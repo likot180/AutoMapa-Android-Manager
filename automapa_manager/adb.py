@@ -120,6 +120,27 @@ class Device:
         return self.model.replace("_", " ") if self.model else self.serial
 
 
+def _scan_open_ports(host: str, cancel: threading.Event, lo: int = 37000, hi: int = 45000) -> list[int]:
+    """Szuka otwartych portów TCP telefonu (tylko ten jeden, wcześniej sparowany adres)."""
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(port: int) -> int:
+        if cancel.is_set():
+            return 0
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.6)
+        try:
+            return port if s.connect_ex((host, port)) == 0 else 0
+        except OSError:
+            return 0
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=500) as pool:
+        return [p for p in pool.map(probe, range(lo, hi + 1)) if p]
+
+
 _WIFI_RE = re.compile(r"^[\d.]+:\d+$")
 
 
@@ -335,6 +356,77 @@ class Adb:
         rc, out, err = self.run(["pair", address, code], timeout=30)
         text = (out + err).strip()
         return "successfully paired" in text.lower(), text
+
+    # ---- parowanie kodem QR (mDNS) ----------------------------------------
+    def mdns_services(self) -> list[tuple[str, str, str]]:
+        """Usługi znalezione przez mDNS: lista (nazwa, typ, adres IP:port)."""
+        rc, out, err = self.run(["mdns", "services"], timeout=15)
+        if rc != 0:
+            raise AdbError((err or out).strip() or "adb mdns services failed")
+        result = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1].startswith("_adb"):
+                result.append((parts[0], parts[1].rstrip("."), parts[2]))
+        return result
+
+    def pair_by_qr(self, name: str, password: str, cancel: threading.Event, timeout: float = 120,
+                   on_status: Optional[Callable[[str], None]] = None) -> tuple[bool, str]:
+        """Czeka, aż telefon zeskanuje kod QR i pojawi się jako usługa ``_adb-tls-pairing``, paruje, a potem łączy.
+
+        Zwraca (powodzenie, komunikat adb). Przerwanie (``cancel``) zgłasza ``Cancelled``.
+        """
+        deadline = time.monotonic() + timeout
+        addr = ""
+        while not addr:
+            if cancel.is_set():
+                raise Cancelled()
+            if time.monotonic() > deadline:
+                return False, "timeout"
+            try:
+                for svc, typ, address in self.mdns_services():
+                    if typ == "_adb-tls-pairing._tcp" and svc == name:
+                        addr = address
+                        break
+            except AdbError:
+                pass
+            if not addr:
+                cancel.wait(1.0)
+        if on_status:
+            on_status("pairing")
+        ok, text = self.pair(addr, password)
+        if not ok:
+            return False, text
+        # Po sparowaniu telefon ogłasza usługę połączenia (inny port niż parowanie). adb czasem łączy się sam,
+        # a czasem nie – dlatego przez ok. 30 s sprawdzamy listę urządzeń i w razie potrzeby łączymy jawnie.
+        host = addr.rsplit(":", 1)[0]
+        last = ""
+        scanned: list[str] = []
+        for attempt in range(30):
+            if cancel.is_set():
+                raise Cancelled()
+            try:
+                if any(d.transport == "wifi" and d.state in ("device", "unauthorized")
+                       and (d.serial.startswith(host + ":") or "_adb-tls-connect" in d.serial)
+                       for d in self.devices()):
+                    return True, text + ("\n" + last if last else "")
+                services = [(svc, address) for svc, typ, address in self.mdns_services()
+                            if typ == "_adb-tls-connect._tcp"]
+            except AdbError:
+                services = []
+            same_host = [a for _, a in services if a.rsplit(":", 1)[0] == host]
+            candidates = same_host or ([a for _, a in services] if len(services) == 1 else [])
+            if not candidates and attempt == 6 and not scanned:
+                # mDNS nie pokazał usługi połączenia (zapory, kilka kart sieciowych, VPN) – port debugowania
+                # bezprzewodowego leży w zakresie dynamicznym, więc szukamy otwartego portu na telefonie.
+                scanned = [f"{host}:{port}" for port in _scan_open_ports(host, cancel)]
+            for cand in candidates or scanned:
+                ok_c, ctext = self.connect(cand)
+                last = ctext
+                if ok_c:
+                    return True, text + "\n" + ctext
+            cancel.wait(1.0)
+        return True, text + "\nno-connect-service"
 
     # ---- wyłączanie debugowania -------------------------------------------
     def settings_put(self, serial: str, name: str, value: int):

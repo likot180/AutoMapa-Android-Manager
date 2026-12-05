@@ -1,0 +1,7 @@
+# Python: skompilowane pliki tworzone automatycznie przy uruchamianiu
+__pycache__/
+*.pyc
+
+# Paczka exe (PyInstaller): wyniki budowania
+build/
+dist/

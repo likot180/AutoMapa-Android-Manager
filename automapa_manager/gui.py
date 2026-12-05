@@ -2,22 +2,29 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import os
 import queue
+import re
+import secrets
+import shutil
+import string
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Any, Callable, Optional
 
-from . import __version__, archive, backup, dialogs, install, maps, theme, widgets
+from . import __version__, archive, backup, dialogs, favedit, favio, favmap, favorites, mapview, install, maps, qr, theme, widgets
 from .adb import ROOT, Adb, AdbError, Cancelled, Device
 from .config import Config
 from .i18n import I18n
 from .messages import translate_adb_message
-from .widgets import (FButton, FCheck, FEntry, FImageLink, FLine, FLink, FProgress, FRadio, FSelect,
+from .widgets import (FButton, FCheck, FEntry, FIconButton, FScrollbar, FSearch, FImageLink, FLine, FLink, FProgress, FRadio, FSelect,
                       NavItem, RoundFrame, px)
 
 ITEM_KEYS = [i.key for i in backup.ITEMS]
@@ -25,6 +32,7 @@ LANG_CODES = ["system", "pl", "en"]
 THEME_CODES = ["system", "light", "dark"]
 CONSOLE_CODES = ["on", "off"]
 URL_OFFICIAL = "https://automapa.pl"
+URL_VIDEO = "https://youtu.be/hHXYaecSXUQ"  # poradnik: debugowanie USB
 URL_OLDER = "https://apkpure.com/pl/automapa-offline-navigation/pl.aqurat.automapa/versions"
 URL_MAPS = "https://www.automapa.pl/nawigacja/pobierz"
 URL_AUTHOR = "https://likoton.pl"
@@ -34,19 +42,24 @@ URL_REVOLUT = "https://revolut.me/piotr7c5k"
 
 # glify Segoe Fluent Icons / Segoe MDL2 Assets
 ICONS = {
+    "edit": "", "favorites": "", "convert": "",
     "connection": "", "backup": "", "create": "", "restore": "",
     "install": "", "prog": "", "maps": "", "settings": "", "about": "",
     "chev_down": "", "chev_right": "",
 }
-PAGE_PARENT = {"create": "backup", "restore": "backup", "prog": "install", "maps": "install"}
-PARENT_FIRST = {"backup": "create", "install": "prog"}
-PARENT_CHILDREN = {"backup": ["create", "restore"], "install": ["prog", "maps"]}
+PAGE_PARENT = {"create": "backup", "restore": "backup", "prog": "install", "maps": "install",
+               "convert": "favorites", "edit": "favorites"}
+PARENT_FIRST = {"backup": "create", "install": "prog", "favorites": "edit"}
+PARENT_CHILDREN = {"backup": ["create", "restore"], "install": ["prog", "maps"], "favorites": ["edit", "convert"]}
+# klucze tłumaczeń podpozycji menu (utworzone, zanim doszły kolejne grupy: backup -> nav_<dziecko>)
+NAV_CHILD_KEYS = {"create": "nav_create", "restore": "nav_restore", "prog": "nav_install_prog",
+                  "maps": "nav_install_maps", "convert": "nav_favorites_convert", "edit": "nav_favorites_edit"}
 
 
 class ScrollFrame(ttk.Frame):
     """Pionowo przewijana zawartość – nic nie jest ucinane w małym oknie."""
 
-    def __init__(self, parent, bg: str, max_width: Optional[int] = None):
+    def __init__(self, parent, bg: str, max_width: Optional[int] = None, pal=None):
         super().__init__(parent)
         # max_width: treść nie rozciąga się ponad ten próg (jak w Ustawieniach Windows 11) – dzięki temu
         # powiększanie okna ponad próg nie wymaga ponownego układania całej strony.
@@ -54,7 +67,7 @@ class ScrollFrame(ttk.Frame):
         self._width_job = None
         self._pending_width = 0
         self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, background=bg)
-        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.vbar = FScrollbar(self, pal, "vertical", self.canvas.yview, bg=bg)
         self.canvas.configure(yscrollcommand=self._on_scroll)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.inner = ttk.Frame(self.canvas)
@@ -90,6 +103,21 @@ class ScrollFrame(ttk.Frame):
         if self._pending_width != getattr(self, "_applied_width", None):
             self._applied_width = self._pending_width
             self.canvas.itemconfigure(self._win, width=self._pending_width)
+
+    def see(self, widget: tk.Misc) -> None:
+        """Przewija stronę tak, aby widżet z fokusem (Tab) był widoczny."""
+        try:
+            self.update_idletasks()
+            total = max(self.inner.winfo_reqheight(), 1)
+            top, view = self.canvas.canvasy(0), self.canvas.winfo_height()
+            y = widget.winfo_rooty() - self.inner.winfo_rooty()
+            h = widget.winfo_height()
+            if y < top:
+                self.canvas.yview_moveto(max(y - 20, 0) / total)
+            elif y + h > top + view:
+                self.canvas.yview_moveto(min(y + h - view + 20, total) / total)
+        except tk.TclError:
+            pass
 
     def can_scroll(self) -> bool:
         return self.inner.winfo_reqheight() > self.canvas.winfo_height()
@@ -134,6 +162,10 @@ class App:
         self.map_info = tk.StringVar()
         self.map_target = tk.StringVar()
         self.storage_note = tk.StringVar()
+        self.fav_var = tk.StringVar(value=cfg.last_fav_file)
+        self.fav_out_var = tk.StringVar()
+        self.fav_info = tk.StringVar()
+        self.fav_doc: Optional[favedit.FavDoc] = None
 
         # --- stan ---
         self.devices: list[Device] = []
@@ -154,7 +186,7 @@ class App:
         self._wrap_job = None
         self._wrap_target = 0
         self._wrap_applied = None
-        self._expanded = {"backup": False, "install": False}
+        self._expanded = {"backup": False, "install": False, "favorites": False}
         self._last_key = None
         self._queue: queue.Queue = queue.Queue()
         self._wake = threading.Event()
@@ -169,6 +201,7 @@ class App:
         self.apk_var.trace_add("write", lambda *a: self._on_apk_changed())
         self.map_file_var.trace_add("write", lambda *a: self._on_map_file_changed())
         self.map_name_var.trace_add("write", lambda *a: self._update_map_target())
+        self.fav_var.trace_add("write", lambda *a: self._on_fav_changed())
 
         self._build()
         self._render_status()
@@ -222,10 +255,31 @@ class App:
         if not self._stop.is_set():
             self.root.after(80, self._pump)
 
-    def _on_wheel(self, units: int, e) -> None:
-        if isinstance(e.widget, (tk.Text, tk.Listbox)):
-            return  # własne przewijanie dziennika / listy rozwijanej
+    def _on_tab_key(self, _e=None) -> None:
+        self._tab_nav = True
+        self.root.after(250, lambda: setattr(self, "_tab_nav", False))
+
+    def _on_focus_in(self, e) -> None:
+        """Tab: strona przewija się do kontrolki, która dostała fokus (tylko przy przechodzeniu klawiszem Tab –
+        fokus nadany programowo, np. polu edycji komórki tabeli, nie przesuwa strony)."""
         sf = getattr(self, "scroll", None)
+        if not getattr(self, "_tab_nav", False):
+            return
+        try:
+            if sf is not None and str(e.widget).startswith(str(sf.inner)):
+                sf.see(e.widget)
+        except tk.TclError:
+            pass
+
+    def _on_wheel(self, units: int, e) -> None:
+        if isinstance(e.widget, (tk.Text, tk.Listbox, ttk.Treeview)):
+            return  # własne przewijanie dziennika / listy rozwijanej
+        try:
+            if e.widget.winfo_toplevel() is not self.root:
+                return  # okno dialogowe lub mapa: nie przewijaj strony w tle
+        except (tk.TclError, AttributeError, KeyError):
+            return
+        sf =getattr(self, "scroll", None)
         if sf is not None and sf.winfo_exists():
             sf.scroll(units)
 
@@ -365,12 +419,25 @@ class App:
         content.pack(side="left", fill="both", expand=True)
         self._build_sidebar(sidebar)
 
-        self.scroll = ScrollFrame(content, p.bg, max_width=px(1120))
+        self.scroll = ScrollFrame(content, p.bg, max_width=px(1120), pal=p)
+        if not getattr(self, "_focus_bound", False):  # _build jest wołane też przy zmianie motywu
+            self._focus_bound = True
+            self._tab_nav = False
+            self.root.bind_all("<FocusIn>", self._on_focus_in, add="+")
+            for seq in ("<Tab>", "<ISO_Left_Tab>"):
+                self.root.bind_all(seq, self._on_tab_key, add="+")
+            self.root.bind_all("<Button-1>", lambda e: setattr(self, "_tab_nav", False), add="+")
         self.scroll.pack(fill="both", expand=True)
         self._build_footer(content)
         container = ttk.Frame(self.scroll.inner, padding=(px(36), px(26), px(36), px(26)))
         container.pack(fill="both", expand=True)
         container.bind("<Configure>", lambda e: self._on_container_width(e.width))
+        # po zakończeniu zmiany rozmiaru / maksymalizacji okno jest odświeżane jednorazowo (bez migotania)
+        self._settle_job = None
+        self._last_state = self.root.state()
+        if not getattr(self, "_root_configure_bound", False):  # _build jest wywoływane też przy zmianie motywu
+            self._root_configure_bound = True
+            self.root.bind("<Configure>", self._on_root_configure, add="+")
 
         self.pages: dict[str, ttk.Frame] = {}
         builders = {
@@ -379,6 +446,8 @@ class App:
             "restore": self._build_restore,
             "prog": self._build_prog,
             "maps": self._build_maps,
+            "edit": self._build_edit,
+            "convert": self._build_convert,
             "settings": self._build_settings,
             "about": self._build_about,
         }
@@ -391,6 +460,7 @@ class App:
         self._update_restore_labels()
         self._on_apk_changed()
         self._on_map_file_changed()
+        self._on_fav_changed()
         self._apply_minsize()
         if self.busy:  # przebudowa interfejsu w trakcie operacji (nie powinna się zdarzać) – zachowaj stopkę
             self._show_footer()
@@ -440,7 +510,7 @@ class App:
                                       insertbackground=p.fg, font=theme.F["mono"], padx=4, pady=2,
                                       selectbackground=p.accent, selectforeground=p.accent_fg)
             self.footer_log.grid(row=0, column=0, sticky="ew")
-            sb = ttk.Scrollbar(box, orient="vertical", command=self.footer_log.yview)
+            sb = FScrollbar(box, p, "vertical", self.footer_log.yview, bg=p.input_fill)
             sb.grid(row=0, column=1, sticky="ns")
             self.footer_log.configure(yscrollcommand=sb.set)
             if self.log_lines:
@@ -562,41 +632,73 @@ class App:
             sub = tk.Frame(sb, background=p.bg)
             self.sub_frames[parent] = sub
             for child in children:
-                key_text = f"nav_{child}" if parent == "backup" else f"nav_install_{child}"
-                add(sub, child, key_text, lambda c=child: self._show_page(c), indent=24)
+                add(sub, child, NAV_CHILD_KEYS[child],lambda c=child: self._show_page(c), indent=24)
             if self._expanded[parent]:
                 sub.pack(fill="x")
+        # kolejność przechodzenia klawiszem Tab = kolejność na ekranie (Ustawienia i O programie na końcu)
+        order = [self.nav_wrap["connection"]]
+        for parent in PARENT_CHILDREN:
+            order += [self.nav_wrap[parent], self.sub_frames[parent]]
+        order += [self.nav_wrap["settings"], self.nav_wrap["about"]]
+        for w in order:
+            w.lift()
 
     def _set_parent_state(self, parent: str, expanded: bool) -> None:
-        self._expanded[parent] = expanded
-        sub = self.sub_frames[parent]
-        if expanded:
-            sub.pack(fill="x", after=self.nav_wrap[parent])
-        else:
-            sub.pack_forget()
-        if theme.ICON_FAMILY:
-            self.nav[parent].set_chevron(ICONS["chev_down"] if expanded else ICONS["chev_right"])
+        with widgets.frozen(self.root):
+            self._expanded[parent] = expanded
+            sub = self.sub_frames[parent]
+            if expanded:
+                sub.pack(fill="x", after=self.nav_wrap[parent])
+            else:
+                sub.pack_forget()
+            if theme.ICON_FAMILY:
+                self.nav[parent].set_chevron(ICONS["chev_down"] if expanded else ICONS["chev_right"])
 
     def _toggle_parent(self, parent: str) -> None:
-        if self._expanded[parent] and self.page in PARENT_CHILDREN[parent]:
-            self._set_parent_state(parent, False)
-        else:
-            self._set_parent_state(parent, True)
-            if self.page not in PARENT_CHILDREN[parent]:
-                self._show_page(PARENT_FIRST[parent])
+        with widgets.frozen(self.root):
+            if self._expanded[parent] and self.page in PARENT_CHILDREN[parent]:
+                self._set_parent_state(parent, False)
+            else:
+                self._set_parent_state(parent, True)
+                if self.page not in PARENT_CHILDREN[parent]:
+                    self._show_page(PARENT_FIRST[parent])
 
     def _show_page(self, key: str) -> None:
-        self.page = key
-        for frame in self.pages.values():
-            frame.pack_forget()
-        self.pages[key].pack(fill="both", expand=True)
-        for k, item in self.nav.items():
-            item.set_selected(k == key)
-        parent = PAGE_PARENT.get(key)
-        if parent and not self._expanded[parent]:
-            self._set_parent_state(parent, True)
-        self.scroll.to_top()
+        with widgets.frozen(self.root):  # strona pojawia się w całości, bez dorysowywania po kawałku
+            self.page = key
+            for frame in self.pages.values():
+                frame.pack_forget()
+            self.pages[key].pack(fill="both", expand=True)
+            for k, item in self.nav.items():
+                item.set_selected(k == key)
+            parent = PAGE_PARENT.get(key)
+            if parent and not self._expanded[parent]:
+                self._set_parent_state(parent, True)
+            self.scroll.to_top()
         self.root.after(30, lambda: self.scroll.winfo_exists() and self.scroll._on_inner())
+
+    def _on_root_configure(self, e) -> None:
+        if e.widget is not self.root or os.name != "nt":
+            return
+        if self._settle_job is not None:
+            self.root.after_cancel(self._settle_job)
+        # krótsze opóźnienie po zmianie stanu (maksymalizacja/przywrócenie), dłuższe po zwykłej zmianie rozmiaru
+        state = self.root.state()
+        delay = 60 if state != self._last_state else 140
+        self._last_state = state
+        self._settle_job = self.root.after(delay, self._settle_redraw)
+
+    def _settle_redraw(self) -> None:
+        self._settle_job = None
+        try:
+            import ctypes
+
+            self.root.update_idletasks()  # układ strony dokończony przed odrysowaniem
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            # INVALIDATE | ALLCHILDREN | UPDATENOW (bez ERASE – mniej migotania)
+            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080 | 0x0100)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_container_width(self, width: int) -> None:
         """Zawijanie etykiet zależy od szerokości strony. Zdarzeń jest dużo podczas zmiany rozmiaru okna,
@@ -684,11 +786,15 @@ class App:
         self.instr_holder = tk.Frame(page, background=p.bg)
         self.instr_card = self._card(self.instr_holder)
         ttk.Label(self.instr_card, text=t("instr_title"), style="CardH3.TLabel").grid(row=0, column=0, sticky="w")
-        self._wl(self.instr_card, t("st_nodev_detail")).grid(row=1, column=0, sticky="w", pady=(px(8), px(12)))
-        FLine(self.instr_card, p).grid(row=2, column=0, sticky="ew")
+        self._wl(self.instr_card, t("st_nodev_detail")).grid(row=1, column=0, sticky="w", pady=(px(8), 0))
+        video = tk.Frame(self.instr_card, background=p.card)  # „Obejrzyj poradnik: youtu.be/…” (odnośnik)
+        video.grid(row=2, column=0, sticky="w", pady=(px(4), px(8)))
+        ttk.Label(video, text=t("instr_video"), style="Card.TLabel").pack(side="left")
+        FLink(video, p, URL_VIDEO.removeprefix("https://"), URL_VIDEO, bg=p.card).pack(side="left", padx=(px(2), 0))
+        FLine(self.instr_card, p).grid(row=3, column=0, sticky="ew")
         ttk.Label(self.instr_card, text=t("instr_wifi_title"), style="CardH3.TLabel").grid(
-            row=3, column=0, sticky="w", pady=(px(12), 0))
-        self._wl(self.instr_card, t("st_nodev_wifi")).grid(row=4, column=0, sticky="w", pady=(px(8), 0))
+            row=4, column=0, sticky="w", pady=(px(12), 0))
+        self._wl(self.instr_card, t("st_nodev_wifi")).grid(row=5, column=0, sticky="w", pady=(px(8), 0))
 
     # ------------------------------------------------------------------
     # strona: Utwórz kopię zapasową
@@ -840,6 +946,1446 @@ class App:
         bar.pack(fill="x", pady=(px(2), px(14)))
         self.btn_maps = self._btn(bar, t("btn_maps_install"), self._on_install_map, accent=True, bg=p.bg, minwidth=120)
         self.btn_maps.pack(side="left")
+
+    # ------------------------------------------------------------------
+    # strona: Ulubione -> Edytuj (podgląd i edycja default.fav.xml)
+    # ------------------------------------------------------------------
+    EDIT_COLS = ("name", "desc", "coords", "type", "coll")
+
+    def _build_edit(self, page) -> None:
+        t, p = self.t, self.pal
+        self._edit_editor = None
+        self._edit_sort: Optional[tuple] = getattr(self, "_edit_sort", None)
+        self._title(page, "page_edit")
+        info = self._card(page)
+        self._wl(info, t("edit_intro")).grid(row=0, column=0, sticky="w")
+
+        card = self._card(page)
+        ttk.Label(card, text=t("edit_load_head"), style="CardH3.TLabel").grid(row=0, column=0, sticky="w",
+                                                                                pady=(0, px(8)))
+        sources = (("btn_edit_device", "device"), ("btn_edit_file", "file"), ("btn_edit_backup", "backup"))
+        row = tk.Frame(card, background=p.card)
+        row.grid(row=1, column=0, sticky="w")
+        for i, (key, src) in enumerate(sources):
+            self._btn(row, t(key), lambda s=src: self._edit_load(s, merge=False)).pack(
+                side="left", padx=(0 if i == 0 else px(8), 0))
+        self.edit_status = tk.StringVar()
+        self._wl(card, style="CardMuted.TLabel", textvariable=self.edit_status).grid(
+            row=2, column=0, sticky="w", pady=(px(12), 0))
+
+        # tabela i przyciski pod nią pojawiają się dopiero po wczytaniu pliku
+        holder = tk.Frame(page, background=p.bg)
+        self.edit_holder = holder
+        tbl = self._card(holder)
+        tb = tk.Frame(tbl, background=p.card)
+        tb.grid(row=0, column=0, sticky="ew", pady=(0, px(8)))
+        # na początku: Dodaj i Importuj (zawsze dostępne), potem akcje na zaznaczonych punktach
+        self.edit_add_btn = FIconButton(tb, p, "", "+", self._edit_add_menu, bg=p.card, tip=t("tip_add"))
+        self.edit_add_btn.pack(side="left", padx=(0, px(4)))
+        self.edit_import_btn = FIconButton(tb, p, "", "↓", self._edit_import_menu, bg=p.card,
+                                           tip=t("tip_import"))
+        self.edit_import_btn.pack(side="left", padx=(0, px(4)))
+        tk.Frame(tb, background=p.border, width=1, height=px(22)).pack(side="left", padx=(px(6), px(10)))
+        self.edit_tools = [
+            FIconButton(tb, p, "", "×", self._edit_delete_selected, bg=p.card, tip=t("tip_delete")),
+            FIconButton(tb, p, "", "→", self._edit_move_menu, bg=p.card, tip=t("tip_move")),
+            FIconButton(tb, p, "", "▤", self._edit_save_selection, bg=p.card, tip=t("tip_save_sel")),
+            FIconButton(tb, p, "", "⌖", self._edit_map_selected, bg=p.card, tip=t("tip_map_sel")),
+        ]
+        for b in self.edit_tools:
+            b.pack(side="left", padx=(0, px(4)))
+        self.edit_sel_label = ttk.Label(tb, style="CardMuted.TLabel")
+        self.edit_sel_label.pack(side="left", padx=(px(10), 0))
+        # wyszukiwarka (po prawej): filtruje wiersze po nazwie, opisie, współrzędnych, typie i kolekcji
+        self._edit_query = tk.StringVar()
+        self._edit_query_job = None
+        srow = tk.Frame(tbl, background=p.card)  # w szerokim oknie leży na prawo od ikon, w wąskim pod nimi
+        self.edit_search = FSearch(srow, p, self._edit_query, width=280, bg=p.card)
+        self.edit_search.pack(side="right")
+        # liczba trafień obok wyszukiwarki (stała szerokość – układ się nie przesuwa podczas pisania)
+        self._edit_found = tk.StringVar()
+        ttk.Label(srow, textvariable=self._edit_found, style="CardMuted.TLabel", width=20,
+                  anchor="e").pack(side="right", padx=(0, px(10)))
+        self._edit_query.trace_add("write", lambda *a: self._edit_query_changed())
+
+        def fit_search(_e=None) -> None:
+            """Wyszukiwarka: obok ikon, a gdy brakuje miejsca – w osobnym wierszu pod nimi (zawsze w granicach karty)."""
+            used = sum(w.winfo_reqwidth() + px(8) for w in tb.winfo_children())
+            total = tb.winfo_width() - px(14)  # prawa krawędź wyszukiwarki = prawa krawędź tabeli (bez paska przewijania)
+            extra = srow.winfo_children()[-1].winfo_reqwidth() + px(10)  # etykieta „Znaleziono”
+            if total <= 1:
+                return
+            if total - used >= px(280) + extra + px(16):
+                srow.grid(row=0, column=0, sticky="e", padx=(0, px(14)))
+                width = px(280)
+            else:
+                srow.grid(row=1, column=0, sticky="e", pady=(0, px(8)), padx=(0, px(14)))
+                width = max(px(120), min(px(280), total - extra - px(8)))
+            if abs(int(self.edit_search.cget("width")) - width) > 2:
+                self.edit_search.configure(width=width)
+
+        tb.bind("<Configure>", fit_search)
+
+        # ramka ma stałą wysokość i nie narzuca szerokości (propagacja wyłączona): tabela dopasowuje się do okna,
+        # a gdy kolumny się nie mieszczą, pojawia się poziomy pasek przewijania
+        frame = tk.Frame(tbl, background=p.card, width=px(200), height=px(28) * 16 + px(48))
+        frame.grid(row=2, column=0, sticky="ew")
+        frame.grid_propagate(False)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(frame, columns=self.EDIT_COLS, show="tree headings", height=16, selectmode="extended")
+        # kolumna drzewa (#0) pełni rolę kolumny pól wyboru; nagłówek zaznacza/odznacza wszystko
+        self._edit_imgs = (widgets.tree_check_image(p, False), widgets.tree_check_image(p, True))
+        tree.heading("#0", image=self._edit_imgs[0], anchor="w", command=self._edit_toggle_all)
+        tree.column("#0", width=px(50), minwidth=px(50), stretch=False, anchor="center")
+        for col, width, least in zip(self.EDIT_COLS, (150, 200, 190, 100, 130), (130, 150, 170, 100, 110)):
+            tree.heading(col, text=t(f"edit_col_{col}"), command=lambda c=col: self._edit_sort_by(c))
+            tree.column(col, width=px(width), minwidth=px(least), stretch=True)
+        vs = FScrollbar(frame, p, "vertical", tree.yview, bg=p.card)
+        hs = FScrollbar(frame, p, "horizontal", tree.xview, bg=p.card)
+        tree.configure(yscrollcommand=lambda *a: (vs.set(*a), self._edit_dots_later()),
+                       xscrollcommand=lambda *a: (self._edit_close_editor(), hs.set(*a), self._edit_dots_x(),
+                                                  self._edit_dots_later()))
+        self._edit_dots: list = []
+        self._edit_dots_job = None
+        tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        tree.bind("<Shift-MouseWheel>", lambda e: (self._edit_close_editor(), tree.xview_scroll(-3 if e.delta > 0 else 3, "units"), "break")[2])
+        tree.bind("<Double-1>", self._edit_cell)
+        tree.bind("<Button-1>", self._edit_click)
+        tree.bind("<MouseWheel>", lambda e: self._edit_close_editor(), add="+")
+        tree.bind("<<TreeviewSelect>>", lambda e: (self._edit_selection_changed(), self._edit_dots_later()))
+        tree.bind("<Configure>", lambda e: self._edit_dots_later(), add="+")
+        tree.bind("<ButtonRelease-1>", lambda e: self._edit_dots_later(), add="+")  # po zmianie szerokości kolumny
+        tree.bind("<Delete>", lambda e: self._edit_delete_selected())
+        tree.bind("<Control-a>", lambda e: (tree.selection_set(tree.get_children()), "break")[1])
+        self.edit_tree = tree
+        self._wl(tbl, t("edit_hint"), "CardMuted.TLabel").grid(row=3, column=0, sticky="w", pady=(px(8), 0))
+
+        bar = tk.Frame(holder, background=p.bg)
+        bar.pack(fill="x", pady=(px(2), px(14)))
+        self.btn_edit_save = self._btn(bar, t("btn_edit_save"), self._edit_save_file, accent=True, bg=p.bg)
+        self.btn_edit_send = self._btn(bar, t("btn_edit_send"), self._edit_send, bg=p.bg)
+        self.btn_edit_csv = self._btn(bar, t("btn_edit_csv"), self._edit_export_menu, bg=p.bg)
+        self.btn_edit_map = self._btn(bar, t("btn_edit_map"), lambda: self._edit_show_map(False), bg=p.bg)
+        for i, b in enumerate((self.btn_edit_save, self.btn_edit_send, self.btn_edit_csv, self.btn_edit_map)):
+            b.pack(side="left", padx=(0 if i == 0 else px(8), 0))
+        self._edit_populate()
+
+    # ---- pomocnicze ----------------------------------------------------
+    def _type_label(self, type_id: int) -> str:
+        if type_id in favedit.KNOWN_TYPES:
+            return self.t(f"fav_type_{type_id}")
+        return self.t("fav_type_unknown", n=type_id)
+
+    def _edit_row_values(self, el) -> tuple:
+        doc = self.fav_doc
+        labels = doc.collection_labels()
+        return (doc.name_of(el), doc.description_of(el), doc.coords_of(el),
+                self._type_label(doc.type_of(el)), self.DOT_PAD + labels[doc.collection_index(el)])
+
+    DOT_PAD = "\u2002\u2002\u2002"  # miejsce na kropkę koloru kolekcji (rysowaną nad komórką)
+
+    def _edit_refresh_row(self, el) -> None:
+        self._edit_dot_cache = None
+        iid = str(self.fav_doc.rows.index(el))
+        self.edit_tree.item(iid, values=self._edit_row_values(el))
+        self._edit_update_status()
+        self._edit_dots_later()
+
+    def _edit_click(self, event):
+        """Kliknięcie pola wyboru przełącza zaznaczenie wiersza; pozostałe kliknięcia działają jak zwykle."""
+        tree = self.edit_tree
+        self._edit_close_editor()
+        if tree.identify_region(event.x, event.y) in ("cell", "tree") and tree.identify_column(event.x) == "#0":
+            iid = tree.identify_row(event.y)
+            if iid:
+                tree.selection_toggle(iid)
+                tree.focus(iid)
+                return "break"
+        return None
+
+    def _edit_toggle_all(self) -> None:
+        self._edit_close_editor(commit=True)
+        tree = self.edit_tree
+        rows = tree.get_children()
+        tree.selection_set(() if rows and len(tree.selection()) == len(rows) else rows)
+
+    def _edit_sync_marks(self) -> None:
+        """Pola wyboru pokazują aktualne zaznaczenie wierszy."""
+        tree = self.edit_tree
+        sel = set(tree.selection())
+        for iid in sel ^ self._edit_marked:
+            if tree.exists(iid):
+                tree.item(iid, image=self._edit_imgs[1 if iid in sel else 0])
+        self._edit_marked = sel
+        total = len(tree.get_children())
+        tree.heading("#0", image=self._edit_imgs[1 if total and len(sel) == total else 0])
+
+    def _edit_update_status(self) -> None:
+        t, doc = self.t, self.fav_doc
+        if doc is None:
+            self.edit_status.set(t("edit_status_none"))
+            return
+        self.edit_status.set(t("edit_status", src=doc.source, n=len(doc.rows),
+                               dirty=t("edit_dirty") if doc.dirty else ""))
+        self._edit_found.set(t("edit_found", m=len(self.edit_tree.get_children()), n=len(doc.rows))
+                             if self._edit_query.get().strip() else "")
+
+    # ---- wyszukiwarka ----------------------------------------------------
+    def _edit_query_changed(self) -> None:
+        if self._edit_query_job is not None:
+            self.root.after_cancel(self._edit_query_job)
+        self._edit_query_job = self.root.after(200, self._edit_apply_filter)
+
+    def _edit_clear_search(self) -> None:
+        self._edit_query.set("")
+        self._edit_apply_filter()
+
+    def _edit_apply_filter(self) -> None:
+        self._edit_query_job = None
+        if self.fav_doc is None:
+            return
+        self._edit_close_editor(commit=True)
+        keep = set(self.edit_tree.selection())  # zaznaczenie widocznych wierszy zostaje
+        self._edit_populate(keep=keep)
+
+    def _edit_matches(self, el, terms: list[str]) -> bool:
+        if not terms:
+            return True
+        doc = self.fav_doc
+        hay = " ".join(self._edit_row_values(el)).casefold()
+        return all(term in hay for term in terms)
+
+    def _edit_sort_key(self, col: str):
+        doc = self.fav_doc
+        labels = doc.collection_labels()
+
+        def coords(el):
+            nums = re.findall(r"-?\d+(?:\.\d+)?", doc.coords_of(el))
+            return tuple(float(n) for n in nums) if len(nums) == 2 else (0.0, 0.0)
+
+        return {
+            "name": lambda el: doc.name_of(el).casefold(),
+            "desc": lambda el: doc.description_of(el).casefold(),
+            "coords": coords,
+            "type": lambda el: self._type_label(doc.type_of(el)).casefold(),
+            "coll": lambda el: labels[doc.collection_index(el)].casefold(),
+        }[col]
+
+    def _edit_sort_by(self, col: str) -> None:
+        self._edit_close_editor(commit=True)
+        cur = self._edit_sort
+        self._edit_sort = (col, not cur[1]) if cur and cur[0] == col else (col, False)
+        self._edit_populate()
+
+    def _edit_populate(self, keep: Optional[set] = None) -> None:
+        tree, doc, t = self.edit_tree, self.fav_doc, self.t
+        scroll_y, scroll_x = tree.yview()[0], tree.xview()[0]  # odbudowa wierszy nie może przewijać tabeli do góry
+        self._edit_dot_cache = None
+        self._edit_marked: set = set()
+        for col in self.EDIT_COLS:  # strzałka przy kolumnie sortowania
+            mark = ""
+            if self._edit_sort and self._edit_sort[0] == col:
+                mark = "  ▼" if self._edit_sort[1] else "  ▲"
+            tree.heading(col, text=t(f"edit_col_{col}") + mark)
+        tree.delete(*tree.get_children())
+        if doc is not None:
+            order = list(range(len(doc.rows)))
+            if self._edit_sort:
+                key = self._edit_sort_key(self._edit_sort[0])
+                order.sort(key=lambda i: key(doc.rows[i]), reverse=self._edit_sort[1])
+            terms = self._edit_query.get().casefold().split()
+            for i in order:
+                if self._edit_matches(doc.rows[i], terms):
+                    tree.insert("", "end", iid=str(i), image=self._edit_imgs[0],
+                                values=self._edit_row_values(doc.rows[i]))
+            if keep:
+                tree.selection_set([i for i in keep if tree.exists(i)])
+            tree.yview_moveto(scroll_y)
+            tree.xview_moveto(scroll_x)
+        if doc is not None:
+            self.edit_holder.pack(fill="x")
+        else:
+            self.edit_holder.pack_forget()
+        self._edit_selection_changed()
+        self._edit_update_status()
+        self._edit_dots_later()
+
+    # ---- kropki koloru kolekcji (nad komórkami kolumny „Kolekcja”) ------------------
+    def _edit_dots_later(self) -> None:
+        if self._edit_dots_job is None:
+            self._edit_dots_job = self.root.after_idle(self._edit_place_dots)
+
+    def _edit_dots_x(self) -> None:
+        """Szybka ścieżka przy przewijaniu w poziomie: wiersze się nie zmieniają, więc kropki tylko przesuwamy
+        o tyle samo (jedno zapytanie o położenie komórki zamiast jednego na wiersz), od razu w trakcie przewijania."""
+        st = getattr(self, "_edit_dots_state", None)
+        tree = self.edit_tree
+        if not st or tree.yview() != st["yview"]:
+            return  # zmieniły się wiersze – pełny układ zrobi _edit_place_dots
+        size = px(10)
+        try:
+            bb = tree.bbox(st["iid0"], "coll")
+        except tk.TclError:
+            return
+        shown = bool(bb) and bb[0] >= 0 and bb[0] + px(8) + size <= tree.winfo_width()
+        if shown and not st["labels"]:
+            return  # kropki jeszcze nie były układane (kolumna była poza widokiem) – zrobi to pełny układ
+        for lab, y in st["labels"]:
+            if shown:
+                lab.place(x=bb[0] + px(8), y=y)
+            else:
+                lab.place_forget()
+
+    def _edit_dot_colors(self) -> dict:
+        """Kolor kolekcji dla każdego punktu (id elementu -> kolor); liczone raz na zmianę danych, nie na wiersz."""
+        cache = getattr(self, "_edit_dot_cache", None)
+        if cache is None:
+            doc = self.fav_doc
+            cache = {}
+            for ci, coll in enumerate(doc._collections()):
+                color = doc.collection_color(ci)
+                for el in favorites._items(coll):
+                    cache[id(el)] = color
+            self._edit_dot_cache = cache
+        return cache
+
+    def _edit_place_dots(self) -> None:
+        """Systemowa tabela pozwala na obrazek tylko w pierwszej kolumnie, więc kropki są małymi etykietami
+        ułożonymi nad widocznymi komórkami kolumny „Kolekcja” (po każdym przewinięciu i zmianie układu)."""
+        self._edit_dots_job = None
+        tree, doc, p = self.edit_tree, self.fav_doc, self.pal
+        used = 0
+        state = {"yview": tree.yview(), "iid0": None, "labels": []}
+        try:
+            if doc is not None and tree.winfo_ismapped():
+                size = px(10)
+                sel = set(tree.selection())
+                sel_bg = theme.selection_colors(p)[0]
+                colors = self._edit_dot_colors()
+                head = tree.winfo_height()
+                first = tree.get_children()[:1]
+                bb0 = tree.bbox(first[0]) if first else ""
+                if bb0 and tree.yview()[0] == 0:
+                    self._edit_head_h = bb0[1]  # wysokość nagłówka (pierwszy wiersz bez przewinięcia)
+                head_h = getattr(self, "_edit_head_h", None) or px(38)
+                iid = tree.identify_row(head_h + 2)
+                while iid and used < 80:
+                    bb = tree.bbox(iid, "coll")
+                    if not bb:
+                        break
+                    x, y, w, h = bb
+                    if y >= head:
+                        break
+                    if x >= 0 and y >= head_h - 2 and x + px(8) + size <= tree.winfo_width():
+                        color = colors.get(id(doc.rows[int(iid)]), p.muted)
+                        if used == len(self._edit_dots):
+                            self._edit_dots.append(tk.Label(tree, borderwidth=0, highlightthickness=0))
+                        lab = self._edit_dots[used]
+                        bg = sel_bg if iid in sel else p.field
+                        if getattr(lab, "_dotstate", None) != (color, bg):  # nie zmieniaj obrazka, gdy się nie zmienił
+                            lab.configure(image=widgets.color_dot_image(p, color, False, size, 0), background=bg)
+                            lab._dotstate = (color, bg)
+                        ypos = y + (h - size) // 2
+                        lab.place(x=x + px(8), y=ypos)
+                        state["labels"].append((lab, ypos))
+                        state["iid0"] = state["iid0"] or iid
+                        used += 1
+                    iid = tree.next(iid)
+        except tk.TclError:
+            pass
+        for lab in self._edit_dots[used:]:
+            lab.place_forget()
+        self._edit_dots_state = state
+
+    def _edit_selection_changed(self) -> None:
+        n = len(self.edit_tree.selection())
+        self._edit_sync_marks()
+        for b in self.edit_tools:
+            b.configure(state="normal" if n else "disabled")
+        self.edit_sel_label.configure(text=self.t("edit_sel_count", n=n) if n else "")
+
+    def _edit_selected(self) -> list:
+        return [self.fav_doc.rows[int(i)] for i in self.edit_tree.selection()]
+
+    def _ask_text(self, title: str, prompt: str, initial: str = "") -> Optional[str]:
+        t, p = self.t, self.pal
+        dlg, body, footer = dialogs.make_shell(self, title)
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
+        ttk.Label(pad, text=prompt, style="Card.TLabel").pack(anchor="w")
+        var = tk.StringVar(value=initial)
+        FEntry(pad, p, var, width=360, bg=p.card).pack(anchor="w", pady=(px(8), 0))
+        result: list = [None]
+
+        def ok() -> None:
+            result[0] = var.get().strip()
+            dlg.destroy()
+
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+        self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
+        self._btn(frow, t("btn_ok"), ok, accent=True, bg=p.bg, minwidth=110).pack(side="right")
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dialogs.show(self, dlg)
+        return result[0] or None
+
+    # ---- edycja komórek ------------------------------------------------
+    def _edit_close_editor(self, commit: bool = False, only=None) -> None:
+        ed = getattr(self, "_edit_editor", None)
+        if not ed or (only is not None and ed[0] is not only):
+            return
+        self._edit_editor = None
+        widget, kind, iid, idx = ed
+        value = widget.get() if kind == "entry" else None
+        try:
+            widget.destroy()
+        except tk.TclError:
+            pass
+        if commit and kind == "entry":
+            self._edit_commit_text(iid, idx, value)
+
+    def _edit_cell(self, event) -> None:
+        t, p, tree, doc = self.t, self.pal, self.edit_tree, self.fav_doc
+        if doc is None or tree.identify_region(event.x, event.y) != "cell":
+            return
+        iid, col = tree.identify_row(event.y), tree.identify_column(event.x)
+        if not iid or not col:
+            return
+        self._edit_close_editor(commit=True)
+        idx = int(col[1:]) - 1  # kolumna #0 to pole wyboru (idx < 0)
+        if idx < 0:
+            return
+        el = doc.rows[int(iid)]
+        if idx == 0 and doc.type_of(el) != favedit.TYPE_OTHER:
+            # nazwy punktów o typie innym niż „Inne” są ustalone przez AutoMapę
+            if not self.ask(t("edit_name_locked", type=self._type_label(doc.type_of(el)),
+                              other=self._type_label(favedit.TYPE_OTHER)), kind="warning"):
+                return
+            doc.set_type(el, favedit.TYPE_OTHER)
+            self._edit_refresh_row(el)
+        bbox = tree.bbox(iid, col)
+        if not bbox:
+            return
+        x, y, w, h = bbox
+        if idx <= 2:
+            current = (doc.name_of(el), doc.description_of(el), doc.coords_of(el))[idx]
+            # tk.Entry z czcionką aplikacji: ttk.Entry w niskim wierszu ucinał dół tekstu
+            ed = tk.Entry(tree, font=theme.F["base"], relief="flat", borderwidth=0, background=p.input_fill,
+                          foreground=p.fg, insertbackground=p.fg, selectbackground=p.accent,
+                          selectforeground=p.accent_fg, highlightthickness=2, highlightbackground=p.input_border,
+                          highlightcolor=p.accent)
+            ed.insert(0, current)
+            ed.select_range(0, "end")
+            eh = max(h, ed.winfo_reqheight())
+            ed.place(x=x, y=y - (eh - h) // 2, width=w, height=eh)
+            ed.focus_set()
+            self._edit_editor = (ed, "entry", iid, idx)
+            ed.bind("<Return>", lambda e: self._edit_close_editor(commit=True))
+            ed.bind("<Escape>", lambda e: self._edit_close_editor())
+            ed.bind("<FocusOut>", lambda e: self._edit_close_editor(commit=True))
+            return
+        if idx == 3:
+            types = doc.known_types()
+            values = [self._type_label(tid) for tid in types]
+            index, emphasis = types.index(doc.type_of(el)), ()
+        else:
+            labels = doc.collection_labels()
+            values = labels + [t("edit_new_coll")]
+            index, emphasis = doc.collection_index(el), (len(labels),)
+        sel = FSelect(tree, p, values, index, on_change=lambda i: self._edit_select_chosen(iid, idx, i),
+                      bg=p.field, width=170)
+        sel.emphasis = emphasis
+        if idx == 4:
+            sel.trash = self._edit_coll_trash()
+            sel.trash_tip = t("tip_delete_collection")
+            sel.edit = self._edit_coll_edit()
+            sel.edit_tip = t("tip_edit_collection")
+            sel.dot_colors = self._edit_coll_dots()
+            sel._paint()
+        sel.on_close = lambda s=sel: self._edit_close_editor(only=s)  # lista zamknięta bez wyboru – usuń pole
+        sel.place(x=x, y=y - (px(34) - h) // 2, width=max(w, px(170)), height=px(34))
+        self._edit_editor = (sel, "select", iid, idx)
+        sel.after(20, sel.open)
+
+    def _edit_select_chosen(self, iid: str, idx: int, choice: int) -> None:
+        doc = self.fav_doc
+        el = doc.rows[int(iid)]
+        self._edit_close_editor()
+        if idx == 3:
+            self._edit_change_type(el, doc.known_types()[choice])
+        else:
+            self._edit_change_collection([el], choice)
+
+    def _edit_commit_text(self, iid: str, idx: int, value: str) -> None:
+        doc = self.fav_doc
+        el = doc.rows[int(iid)]
+        if idx == 0:
+            doc.set_text(el, "name", value)
+        elif idx == 1:
+            doc.set_text(el, "description", value)
+        else:
+            try:
+                doc.set_coords(el, value)
+            except ValueError:
+                self.warn(self.t("edit_coords_bad"))
+        self._edit_refresh_row(el)
+
+    def _edit_change_type(self, el, type_id: int) -> None:
+        t, doc = self.t, self.fav_doc
+        if doc.type_of(el) == type_id:
+            return
+        owner = doc.type_owner(type_id, el)
+        if owner is not None:
+            point = (doc.name_of(owner) or doc.description_of(owner)
+                     or t("edit_point_unnamed", id=owner.get("id", "")))
+            if not self.ask(t("edit_type_used", type=self._type_label(type_id), point=point,
+                              other=self._type_label(favedit.TYPE_OTHER)), kind="warning"):
+                return  # stan sprzed próby zmiany
+            doc.set_type(owner, favedit.TYPE_OTHER)
+            self._edit_refresh_row(owner)
+        doc.set_type(el, type_id)
+        self._edit_refresh_row(el)
+
+    def _edit_change_collection(self, els: list, choice: int) -> None:
+        t, doc = self.t, self.fav_doc
+        labels = doc.collection_labels()
+        if choice >= len(labels):  # „+ Nowa kolekcja…”
+            res = self._ask_new_collection()
+            if res is None:
+                return
+            choice = doc.add_collection(*res)
+        for el in els:
+            doc.move_to(el, choice)
+            self._edit_refresh_row(el)
+
+    # ---- nowa kolekcja z wyborem koloru ----------------------------------
+    def _ask_new_collection(self):
+        """Pyta o nazwę i kolor (paleta AutoMapy) nowej kolekcji; zwraca (nazwa, color_set) albo None."""
+        return self._ask_collection("edit_coll_title")
+
+    def _ask_collection(self, title_key: str, initial_name: str = "", initial_color: Optional[int] = None,
+                        rename: bool = True, exclude: Optional[int] = None):
+        """Okno nazwy i koloru kolekcji (nowa albo edytowana); zwraca (nazwa, color_set) albo None."""
+        t, p, doc = self.t, self.pal, self.fav_doc
+        dlg, body, footer = dialogs.make_shell(self, t(title_key))
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
+        ttk.Label(pad, text=t("edit_coll_prompt" if title_key == "edit_coll_title" else "edit_coll_name"),
+                  style="Card.TLabel").pack(anchor="w")
+        var = tk.StringVar(value=initial_name)
+        entry = FEntry(pad, p, var, width=360, bg=p.card)
+        entry.pack(anchor="w", pady=(px(8), 0))
+        if not rename:
+            entry.set_enabled(False)  # nazwa kolekcji głównej jest stała
+        ttk.Label(pad, text=t("edit_coll_color"), style="CardMuted.TLabel").pack(anchor="w", pady=(px(14), px(6)))
+        size, gap, m = px(34), px(14), px(5)
+        cols = 5
+        canvas = tk.Canvas(pad, width=cols * (size + gap) - gap + 2 * m, height=2 * (size + gap) - gap + 2 * m,
+                           background=p.card, highlightthickness=0, cursor="hand2")
+        canvas.pack(anchor="w")
+        chosen = [initial_color if initial_color is not None else doc.suggest_color_set()]
+        err = tk.StringVar()
+
+        def cell(i: int) -> tuple[int, int]:
+            return m + (i % cols) * (size + gap), m + (i // cols) * (size + gap)
+
+        def paint() -> None:
+            canvas.delete("all")
+            for i, color in enumerate(favedit.COLLECTION_COLORS):
+                x, y = cell(i)
+                img = widgets.color_dot_image(p, color, i == chosen[0], size, m)
+                canvas.create_image(x - m, y - m, anchor="nw", image=img)
+
+        def click(e) -> None:
+            for i in range(len(favedit.COLLECTION_COLORS)):
+                x, y = cell(i)
+                if x - gap // 2 <= e.x <= x + size + gap // 2 and y - gap // 2 <= e.y <= y + size + gap // 2:
+                    chosen[0] = i
+                    paint()
+                    return
+
+        canvas.bind("<Button-1>", click)
+        paint()
+        ttk.Label(pad, textvariable=err, style="Card.TLabel", foreground=p.err).pack(anchor="w", pady=(px(8), 0))
+        result: list = [None]
+
+        def ok() -> None:
+            name = var.get().strip()
+            if not name:
+                return
+            others = [x for i, x in enumerate(doc.collection_labels()) if i != exclude]
+            if name.casefold() in (x.casefold() for x in others):
+                err.set(t("edit_coll_dup"))
+                return
+            result[0] = (name, chosen[0])
+            dlg.destroy()
+
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+        self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
+        self._btn(frow, t("btn_ok"), ok, accent=True, bg=p.bg, minwidth=110).pack(side="right")
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        if rename:
+            dlg.after(150, entry.focus_set)
+        dialogs.show(self, dlg)
+        return result[0]
+
+    # ---- eksport (CSV, GPX, KML) -----------------------------------------
+    def _edit_export_menu(self) -> None:
+        self._edit_close_editor(commit=True)
+        if self.fav_doc is None:
+            return
+        kinds = ("csv", "gpx", "kml")
+        widgets.open_menu(self.btn_edit_csv, ["CSV", "GPX", "KML"], lambda i: self._edit_export(kinds[i]))
+
+    def _edit_export_points(self, els: list) -> list[dict]:
+        doc = self.fav_doc
+        labels = doc.collection_labels()
+        out = []
+        for el in els:
+            geo = el.get("point_geo", "").split()
+            if len(geo) != 2:
+                continue
+            ci = doc.collection_index(el)
+            out.append({"name": doc.name_of(el), "desc": doc.description_of(el), "lon": geo[0], "lat": geo[1],
+                        "type_name": self._type_label(doc.type_of(el)), "coll": labels[ci],
+                        "color": doc.collection_color(ci)})
+        return out
+
+    def _edit_export(self, kind: str) -> None:
+        """Eksportuje zaznaczone punkty, a gdy nic nie zaznaczono – wszystkie."""
+        t, doc = self.t, self.fav_doc
+        self._edit_close_editor(commit=True)
+        if doc is None:
+            return
+        els = self._edit_selected() or list(doc.rows)
+        names = {"csv": t("edit_csv_filetype"), "gpx": t("edit_gpx_filetype"), "kml": t("edit_kml_filetype")}
+        path = filedialog.asksaveasfilename(
+            initialfile=f"ulubione.{kind}", defaultextension=f".{kind}",
+            filetypes=[(names[kind], f"*.{kind}"), ("*", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            if kind == "csv":
+                headers = [t("csv_type_id"), t("csv_type_name"), t("edit_col_name"), t("edit_col_desc"),
+                           t("edit_col_addr"), t("edit_col_coords"), t("edit_col_coll")]
+                n = doc.export_csv(Path(path), headers, self._type_label, els)
+            else:
+                points = self._edit_export_points(els)
+                fn = favio.export_gpx if kind == "gpx" else favio.export_kml
+                n = fn(Path(path), points, t("edit_map_title"))
+        except OSError as e:
+            self.error(str(e))
+            return
+        self.info(t("edit_csv_saved", n=n, path=os.path.normpath(path)))
+
+    # ---- menu „Dodaj punkt” i „Importuj” ---------------------------------
+    def _edit_add_menu(self) -> None:
+        self._edit_close_editor(commit=True)
+        if self.fav_doc is None:
+            return
+        t = self.t
+        actions = (self._edit_add_dialog, lambda: self._edit_load("device", merge=True),
+                   lambda: self._edit_load("file", merge=True), lambda: self._edit_load("backup", merge=True))
+        widgets.open_menu(self.edit_add_btn, [t("edit_add_new"), t("edit_add_device"), t("edit_add_file"),
+                                              t("edit_add_backup")], lambda i: actions[i]())
+
+    def _edit_import_menu(self) -> None:
+        self._edit_close_editor(commit=True)
+        if self.fav_doc is None:
+            return
+        kinds = ("csv", "gpx", "kml")
+        widgets.open_menu(self.edit_import_btn, ["CSV…", "GPX…", "KML…"], lambda i: self._edit_import_file(kinds[i]))
+
+    # ---- import z CSV / GPX / KML: podgląd i dopasowanie pól ---------------
+    def _edit_import_file(self, kind: str) -> None:
+        t = self.t
+        names = {"csv": t("edit_csv_filetype"), "gpx": t("edit_gpx_filetype"), "kml": t("edit_kml_filetype")}
+        path = filedialog.askopenfilename(filetypes=[(names[kind], f"*.{kind}"), ("*", "*.*")])
+        if not path:
+            return
+        fallback = lambda n: t("imp_col_fallback", n=n)  # noqa: E731
+        try:
+            if kind == "csv":
+                table = favio.read_csv(Path(path), True, fallback)
+            elif kind == "gpx":
+                table = favio.read_gpx(Path(path))
+            else:
+                table = favio.read_kml(Path(path))
+        except (OSError, ET.ParseError, csv.Error, ValueError) as e:
+            self.error(t("imp_err_read", err=str(e)))
+            return
+        if not table.rows and kind != "csv":
+            self.warn(t("imp_empty"))
+            return
+        self._edit_import_wizard(table, os.path.basename(path), kind)
+
+    def _edit_import_wizard(self, table, filename: str, kind: str) -> None:
+        t, p, doc = self.t, self.pal, self.fav_doc
+        dlg, body, footer = dialogs.make_shell(self, t("imp_title", fmt=kind.upper()))
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(24), pady=px(18))
+        ttk.Label(pad, text=t("imp_intro", file=filename), style="Card.TLabel", wraplength=px(780),
+                  justify="left").pack(anchor="w")
+        state = {"table": table}
+        none_label = t("imp_none")
+        head_var = tk.BooleanVar(value=True)
+        if kind == "csv":
+            self._check(pad, t("imp_header_row"), head_var).pack(anchor="w", pady=(px(8), 0))
+        prev_label = ttk.Label(pad, style="CardMuted.TLabel")
+        prev_label.pack(anchor="w", pady=(px(10), px(4)))
+        holder = tk.Frame(pad, background=p.card, width=px(780), height=px(190))
+        holder.pack(anchor="w")
+        holder.pack_propagate(False)
+        tree = ttk.Treeview(holder, show="headings", height=6)
+        hs = FScrollbar(holder, p, "horizontal", tree.xview, bg=p.card)
+        vs = FScrollbar(holder, p, "vertical", tree.yview, bg=p.card)
+        tree.configure(xscrollcommand=hs.set, yscrollcommand=vs.set)
+        hs.pack(side="bottom", fill="x")
+        vs.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
+        ttk.Label(pad, text=t("imp_map_head"), style="CardH3.TLabel").pack(anchor="w", pady=(px(14), px(6)))
+        grid = tk.Frame(pad, background=p.card)
+        grid.pack(anchor="w")
+        selects: dict[str, FSelect] = {}
+        layout = [("name", 0, 0), ("desc", 1, 0), ("coords", 2, 0), ("lat", 0, 2), ("lon", 1, 2),
+                  ("type", 2, 2), ("coll", 3, 2)]
+        for f, r, c in layout:
+            ttk.Label(grid, text=t(f"imp_f_{f}"), style="Card.TLabel").grid(
+                row=r, column=c, sticky="w", padx=(0 if c == 0 else px(24), px(10)), pady=px(4))
+            sel = FSelect(grid, p, [none_label], 0, on_change=lambda i: refresh(), bg=p.card, width=230)
+            sel.grid(row=r, column=c + 1, sticky="w", pady=px(4))
+            selects[f] = sel
+
+        colls = doc.collection_labels()
+        default_idx = [next((i for i in range(len(colls)) if doc.is_protected(i)), 0)]
+        drow = tk.Frame(pad, background=p.card)
+        drow.pack(anchor="w", pady=(px(10), 0))
+        ttk.Label(drow, text=t("imp_default_coll"), style="Card.TLabel").pack(side="left", padx=(0, px(10)))
+
+        def coll_changed(i: int) -> None:
+            labels = doc.collection_labels()
+            if i < len(labels):
+                default_idx[0] = i
+                refresh()
+                return
+            res = self._ask_new_collection()
+            if res is None:
+                coll_sel.select(default_idx[0])
+                return
+            default_idx[0] = doc.add_collection(*res)
+            labels = doc.collection_labels()
+            coll_sel.dot_colors = self._edit_coll_dots()
+            coll_sel.set_values(labels + [t("edit_new_coll")], default_idx[0])
+            coll_sel.emphasis = (len(labels),)
+            refresh()
+
+        coll_sel = FSelect(drow, p, colls + [t("edit_new_coll")], default_idx[0], on_change=coll_changed,
+                           bg=p.card, width=260)
+        coll_sel.emphasis = (len(colls),)
+        coll_sel.dot_colors = self._edit_coll_dots()
+        coll_sel.pack(side="left")
+        skip_var = tk.BooleanVar(value=True)
+        self._check(pad, t("imp_skip_dups"), skip_var).pack(anchor="w", pady=(px(10), 0))
+        summary = tk.StringVar()
+        ttk.Label(pad, textvariable=summary, style="Card.TLabel", wraplength=px(780), justify="left").pack(
+            anchor="w", pady=(px(10), 0))
+        plan_box: list = [None]
+
+        def current_mapping() -> dict[str, int]:
+            return {f: selects[f].index - 1 for f in favio.FIELDS}
+
+        def refresh() -> None:
+            tb = state["table"]
+            m = current_mapping()
+            has_coords = m["coords"] >= 0 or (m["lat"] >= 0 and m["lon"] >= 0)
+            if not has_coords:
+                plan_box[0] = None
+                summary.set(t("imp_need_coords"))
+                btn_import.configure(state="disabled")
+                return
+            plan = favio.build_plan(doc, tb, m, skip_var.get())
+            plan_box[0] = plan
+            text = t("imp_summary", n=len(plan.items), bad=plan.bad, dup=plan.duplicates, dem=plan.demoted)
+            if tb.note:
+                text += "\n" + t("imp_note_" + tb.kind, n=tb.note)
+            summary.set(text)
+            btn_import.configure(state="normal" if plan.items else "disabled")
+
+        def load_table(tb) -> None:
+            state["table"] = tb
+            tree.delete(*tree.get_children())
+            cols = [f"c{i}" for i in range(len(tb.headers))]
+            tree.configure(columns=cols)
+            for c, h in zip(cols, tb.headers):
+                tree.heading(c, text=h)
+                tree.column(c, width=px(130), minwidth=px(60), stretch=False)
+            for row in tb.rows[:50]:
+                tree.insert("", "end", values=row)
+            prev_label.configure(text=t("imp_preview", n=min(50, len(tb.rows)), total=len(tb.rows)))
+            values = [none_label] + list(tb.headers)
+            auto = favio.auto_map(tb)
+            for f, sel in selects.items():
+                sel.set_values(values, auto[f] + 1)
+
+        def header_toggled(*_a) -> None:
+            tb = state["table"]
+            if tb.kind == "csv":
+                load_table(favio.csv_table(tb.raw, head_var.get(), lambda n: t("imp_col_fallback", n=n)))
+                refresh()
+
+        head_var.trace_add("write", header_toggled)
+        skip_var.trace_add("write", lambda *a: refresh())
+        result: list = [0]
+
+        def do_import() -> None:
+            plan = plan_box[0]
+            if plan is None or not plan.items:
+                return
+            result[0] = favio.apply_plan(doc, plan, default_idx[0])
+            dlg.destroy()
+
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+        self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
+        btn_import = self._btn(frow, t("imp_btn"), do_import, accent=True, bg=p.bg, minwidth=110)
+        btn_import.pack(side="right")
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        load_table(table)
+        refresh()
+        dialogs.show(self, dlg)
+        self._edit_populate()  # także po anulowaniu: w oknie mogły powstać kolekcje
+        if result[0]:
+            self.info(t("imp_done", n=result[0]))
+
+    # ---- mapa ------------------------------------------------------------
+    def _edit_map_selected(self) -> None:
+        self._edit_show_map(True)
+
+    def _edit_show_map(self, selected_only: bool) -> None:
+        t, doc = self.t, self.fav_doc
+        self._edit_close_editor(commit=True)
+        if doc is None:
+            return
+        els = self._edit_selected() if selected_only else list(doc.rows)
+        labels = doc.collection_labels()
+        points, skipped = [], 0
+        for el in els:
+            geo = el.get("point_geo", "").split()
+            try:
+                lon, lat = float(geo[0]), float(geo[1])
+            except (IndexError, ValueError):
+                skipped += 1
+                continue
+            ci = doc.collection_index(el)
+            points.append({"lat": lat, "lon": lon, "name": doc.name_of(el), "desc": doc.description_of(el),
+                           "type": self._type_label(doc.type_of(el)), "coll": labels[ci], "coll_index": ci,
+                           "color": doc.collection_color(ci)})
+        if not points:
+            self.warn(t("edit_map_none"))
+            return
+        browser_labels = {"type": t("edit_col_type"), "desc": t("edit_col_desc"), "coll": t("edit_col_coll"),
+                          "coords": t("edit_col_coords")}
+        self._open_map_window(points, browser_labels, skipped)
+
+    def _open_map_window(self, points: list[dict], browser_labels: dict, skipped: int) -> None:
+        """Okno z wbudowaną mapą; kolory punktów zależą od kolekcji."""
+        t, p = self.t, self.pal
+        old = getattr(self, "_map_win", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._map_win = win
+        win.title(t("edit_map_title"))
+        win.configure(background=p.bg)
+        win.transient(self.root)
+        try:
+            if self.root.tk.call("tk", "windowingsystem") == "win32":
+                win.iconbitmap(default=str(ROOT / "assets" / "app.ico"))
+        except tk.TclError:
+            pass
+        w, h = px(980), px(700)
+        self.root.update_idletasks()
+        x = self.root.winfo_rootx() + max((self.root.winfo_width() - w) // 2, 0)
+        y = self.root.winfo_rooty() + max((self.root.winfo_height() - h) // 2, 0)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.minsize(px(500), px(400))
+        view = mapview.MapView(win, p)
+        names: dict[int, tuple[str, int]] = {}
+        colors: dict[int, str] = {}
+        for pt in points:
+            colors[pt["coll_index"]] = pt["color"]
+            pt["lines"] = [pt["name"] or pt["type"], f"{browser_labels['type']}: {pt['type']}"]
+            if pt["desc"]:
+                pt["lines"].append(f"{browser_labels['desc']}: {pt['desc']}")
+            pt["lines"] += [f"{browser_labels['coll']}: {pt['coll']}",
+                            f"{browser_labels['coords']}: {pt['lat']}, {pt['lon']}"]
+            name, count = names.get(pt["coll_index"], (pt["coll"], 0))
+            names[pt["coll_index"]] = (name, count + 1)
+        legend = [(colors[k], f"{n} ({c})") for k, (n, c) in sorted(names.items())]
+        footer = tk.Frame(win, background=p.bg)
+        footer.pack(side="bottom", fill="x")
+        view.pack(side="top", fill="both", expand=True)
+        row = tk.Frame(footer, background=p.bg)
+        row.pack(fill="x", padx=px(16), pady=px(10))
+        info = t("edit_map_count", n=len(points)) + (" " + t("edit_map_skipped", n=skipped) if skipped else "")
+        ttk.Label(row, text=info, style="Muted.TLabel").pack(side="left")
+        self._btn(row, t("btn_close"), win.destroy, bg=p.bg, minwidth=100).pack(side="right")
+        self._btn(row, t("btn_map_browser"), lambda: self._map_in_browser(points, browser_labels),
+                  bg=p.bg).pack(side="right", padx=(0, px(8)))
+        win.update_idletasks()
+        view.set_points(points, legend)
+        win.bind("<Escape>", lambda e: win.destroy())
+
+    def _map_in_browser(self, points: list[dict], labels: dict) -> None:
+        try:
+            favmap.open_map(points, self.t("edit_map_title"), labels)
+        except OSError as e:
+            self.error(str(e))
+
+    # ---- usuwanie kolekcji ---------------------------------------------
+    def _edit_coll_trash(self) -> dict:
+        doc = self.fav_doc
+        return {i: self._edit_delete_collection for i in range(len(doc.collection_labels()))
+                if not doc.is_protected(i)}
+
+    def _edit_coll_dots(self) -> list:
+        """Kolory kropek dla listy kolekcji (ostatnia pozycja „+ Nowa kolekcja…” nie ma kropki)."""
+        doc = self.fav_doc
+        return [doc.collection_color(i) for i in range(len(doc.collection_labels()))] + [None]
+
+    def _edit_coll_edit(self) -> dict:
+        return {i: self._edit_edit_collection for i in range(len(self.fav_doc.collection_labels()))}
+
+    def _edit_edit_collection(self, index: int) -> None:
+        """Zmiana nazwy i koloru kolekcji (ikona ołówka na liście kolekcji)."""
+        doc = self.fav_doc
+        self._edit_close_editor()
+        res = self._ask_collection("edit_coll_edit_title", doc.collection_labels()[index],
+                                   doc.collection_color_set(index), rename=not doc.is_protected(index),
+                                   exclude=index)
+        if res is None:
+            return
+        doc.update_collection(index, res[0], res[1])
+        self._edit_populate(keep=set(self.edit_tree.selection()))
+
+    def _edit_delete_collection(self, index: int) -> None:
+        t, doc = self.t, self.fav_doc
+        self._edit_close_editor()
+        label = doc.collection_labels()[index]
+        n = len(doc.collection_points(index))
+        if n == 0:
+            if not self.ask(t("edit_coll_del_empty", name=label), kind="warning"):
+                return
+            doc.delete_collection(index)
+        else:
+            choice = self._ask_collection_delete(label, n, index)
+            if choice is None:
+                return
+            doc.delete_collection(index, choice[1])
+        self._edit_populate()
+
+    def _ask_collection_delete(self, label: str, n: int, index: int):
+        """Okno z ostrzeżeniem: ('move', indeks kolekcji docelowej), ('delete', None) albo None (anuluj)."""
+        t, p, doc = self.t, self.pal, self.fav_doc
+        labels = doc.collection_labels()
+        targets = [i for i in range(len(labels)) if i != index]
+        start = next((k for k, i in enumerate(targets) if doc.is_protected(i)), 0)
+        dlg, body, footer = dialogs.make_shell(self, t("edit_coll_del_title"))
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
+        ttk.Label(pad, text=t("edit_coll_del_warn", name=label, n=n), style="Card.TLabel",
+                  wraplength=px(470), justify="left").pack(anchor="w")
+        ttk.Label(pad, text=t("edit_coll_del_move_to"), style="CardMuted.TLabel").pack(
+            anchor="w", pady=(px(14), px(6)))
+        sel = FSelect(pad, p, [labels[i] for i in targets], start, bg=p.card, width=360)
+        sel.pack(anchor="w")
+        result: list = [None]
+
+        def move() -> None:
+            result[0] = ("move", targets[sel.index])
+            dlg.destroy()
+
+        def remove() -> None:
+            result[0] = ("delete", None)
+            dlg.destroy()
+
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+        self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
+        self._btn(frow, t("edit_coll_del_btn_all"), remove, bg=p.bg).pack(side="right", padx=(px(8), 0))
+        self._btn(frow, t("edit_coll_del_btn_move"), move, accent=True, bg=p.bg).pack(side="right")
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dialogs.show(self, dlg)
+        return result[0]
+
+    # ---- import (menu) i dodawanie punktu ------------------------------
+    def _edit_add_dialog(self) -> None:
+        t, p, doc = self.t, self.pal, self.fav_doc
+        self._edit_close_editor(commit=True)
+        if doc is None:
+            return
+        dlg, body, footer = dialogs.make_shell(self, t("edit_add_title"), width=560)
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
+        pad.columnconfigure(1, weight=1)
+        nv, dv, cv = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        types = doc.known_types()
+        err = tk.StringVar()
+        state = {"coll": next((i for i in range(len(doc.collection_labels())) if doc.is_protected(i)), 0)}
+
+        def label(row: int, key: str) -> None:
+            ttk.Label(pad, text=t(key), style="Card.TLabel").grid(row=row, column=0, sticky="w",
+                                                                   padx=(0, px(14)), pady=px(6))
+
+        entries = {}
+        for row, (key, var) in enumerate((("edit_add_name", nv), ("edit_col_desc", dv),
+                                          ("edit_col_coords", cv))):
+            label(row, key)
+            entries[key] = FEntry(pad, p, var, width=340, bg=p.card)
+            entries[key].grid(row=row, column=1, sticky="w", pady=px(6))
+        saved_name = [""]
+
+        def type_changed(i: int) -> None:
+            """Typ inny niż „Inne”: nazwa = nazwa typu i nie można jej zmienić (pole wyszarzone)."""
+            ne = entries["edit_add_name"]
+            if types[i] != favedit.TYPE_OTHER:
+                if ne.entry.cget("state") == "normal":
+                    saved_name[0] = nv.get()
+                nv.set(self._type_label(types[i]))
+                ne.set_enabled(False)
+            else:
+                ne.set_enabled(True)
+                nv.set(saved_name[0])
+                saved_name[0] = ""
+
+        label(3, "edit_col_type")
+        type_sel = FSelect(pad, p, [self._type_label(x) for x in types], types.index(favedit.TYPE_OTHER),
+                           on_change=type_changed, bg=p.card, width=340)
+        type_sel.grid(row=3, column=1, sticky="w", pady=px(6))
+        label(4, "edit_col_coll")
+
+        def delete_here(index: int) -> None:
+            before = len(doc.collection_labels())
+            self._edit_delete_collection(index)
+            if len(doc.collection_labels()) != before:  # kolekcja usunięta: wróć do „Moje ulubione”
+                refresh_coll(next((i for i in range(len(doc.collection_labels())) if doc.is_protected(i)), 0))
+
+        def edit_here(index: int) -> None:
+            self._edit_edit_collection(index)
+            refresh_coll(state["coll"])
+
+        def refresh_coll(index: int) -> None:
+            labels = doc.collection_labels()
+            state["coll"] = index
+            coll_sel.dot_colors = self._edit_coll_dots()
+            coll_sel.set_values(labels + [t("edit_new_coll")], index)
+            coll_sel.emphasis = (len(labels),)
+            coll_sel.trash = {i: delete_here for i in range(len(labels)) if not doc.is_protected(i)}
+            coll_sel.trash_tip = t("tip_delete_collection")
+            coll_sel.edit = {i: edit_here for i in range(len(labels))}
+            coll_sel.edit_tip = t("tip_edit_collection")
+
+        def coll_changed(i: int) -> None:
+            labels = doc.collection_labels()
+            if i < len(labels):
+                state["coll"] = i
+                return
+            res = self._ask_new_collection()
+            if res is None:
+                coll_sel.select(state["coll"])
+            else:
+                refresh_coll(doc.add_collection(*res))
+
+        coll_sel = FSelect(pad, p, [], 0, on_change=coll_changed, bg=p.card, width=340)
+        coll_sel.grid(row=4, column=1, sticky="w", pady=px(6))
+        refresh_coll(state["coll"])
+        ttk.Label(pad, textvariable=err, style="Card.TLabel", foreground=p.err, wraplength=px(440),
+                  justify="left").grid(row=5, column=0, columnspan=2, sticky="w", pady=(px(8), 0))
+        ttk.Label(pad, text=t("edit_add_hint"), style="CardMuted.TLabel", wraplength=px(440),
+                  justify="left").grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
+        result: list = [None]
+
+        def ok() -> None:
+            name, coords = nv.get().strip(), cv.get().strip()
+            if not name:
+                err.set(t("edit_add_need_name"))
+                return
+            try:
+                favedit.FavDoc.parse_coords(coords)
+            except ValueError:
+                err.set(t("edit_coords_bad"))
+                return
+            type_id = types[type_sel.index]
+            owner = doc.type_owner(type_id, None)
+            if owner is not None:
+                point = (doc.name_of(owner) or doc.description_of(owner)
+                         or t("edit_point_unnamed", id=owner.get("id", "")))
+                if not self.ask(t("edit_type_used_new", type=self._type_label(type_id), point=point,
+                                  other=self._type_label(favedit.TYPE_OTHER)), kind="warning"):
+                    return
+            result[0] = doc.add_point(name, coords, dv.get().strip(), type_id, state["coll"])
+            dlg.destroy()
+
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+        self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
+        self._btn(frow, t("edit_add_btn"), ok, accent=True, bg=p.bg, minwidth=110).pack(side="right")
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dialogs.show(self, dlg)
+        self._edit_populate()  # także po anulowaniu: w oknie mogły powstać lub zniknąć kolekcje
+        el = result[0]
+        if el is not None:
+            iid = str(doc.rows.index(el))
+            self.edit_tree.selection_set(iid)
+            self.edit_tree.see(iid)
+
+    # ---- działania na zaznaczonych punktach ----------------------------
+    def _edit_delete_selected(self) -> None:
+        self._edit_close_editor(commit=True)
+        els = self._edit_selected() if self.fav_doc else []
+        if not els:
+            return
+        if not self.ask(self.t("edit_delete_confirm", n=len(els)), kind="warning"):
+            return
+        self.fav_doc.delete(els)
+        self._edit_populate()
+
+    def _edit_move_menu(self) -> None:
+        self._edit_close_editor(commit=True)
+        els = self._edit_selected() if self.fav_doc else []
+        if not els:
+            return
+        labels = self.fav_doc.collection_labels()
+        widgets.open_menu(self.edit_tools[1], labels + [self.t("edit_new_coll")],
+                          lambda i: self._edit_change_collection(self._edit_selected(), i),
+                          emphasis=(len(labels),), trash=self._edit_coll_trash(),
+                          trash_tip=self.t("tip_delete_collection"), edit=self._edit_coll_edit(),
+                          edit_tip=self.t("tip_edit_collection"), dot_colors=self._edit_coll_dots())
+
+    def _edit_save_selection(self) -> None:
+        t = self.t
+        self._edit_close_editor(commit=True)
+        els = self._edit_selected() if self.fav_doc else []
+        if not els:
+            return
+        path = filedialog.asksaveasfilename(
+            initialfile="default.fav.xml", defaultextension=".xml",
+            filetypes=[(t("fav_xml_filetype"), "*.fav.xml"), ("*", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(self.fav_doc.subset_xml(els))
+        except OSError as e:
+            self.error(str(e))
+            return
+        self.info(t("edit_saved_selection", n=len(els), path=os.path.normpath(path)))
+
+    # ---- wczytywanie i scalanie ----------------------------------------
+    def _edit_can_replace(self) -> bool:
+        doc = self.fav_doc
+        return not (doc is not None and doc.dirty) or bool(self.ask(self.t("edit_discard"), kind="warning"))
+
+    def _fav_device_display(self) -> str:
+        return f"{self.t('storage_where_internal')}: " + favorites.device_path().removeprefix("/sdcard/")
+
+    def _edit_deliver(self, text: str, source: str, merge: bool) -> None:
+        """Przyjmuje wczytany tekst pliku: otwiera go do edycji albo scala z bieżącym."""
+        t = self.t
+        try:
+            other = favedit.FavDoc.from_text(text, source)
+        except favorites.FavError as e:
+            self.error(t("edit_err_read", err=str(e)))
+            return
+        if not merge or self.fav_doc is None:
+            self.fav_doc = other
+            self._edit_populate()
+            return
+        doc = self.fav_doc
+        choices: dict[int, str] = {}
+        for type_id, cur, new in doc.merge_conflicts(other):
+            def label(el) -> str:
+                return doc.name_of(el) or doc.description_of(el) or t("edit_point_unnamed", id=el.get("id", ""))
+
+            answer = dialogs.dialog(
+                self, "warning", t("edit_merge_conflict_title"),
+                t("edit_merge_conflict", type=self._type_label(type_id), cur=label(cur), new=label(new),
+                  other=self._type_label(favedit.TYPE_OTHER)),
+                [(t("edit_use_current"), "cur"), (t("edit_use_added"), "new"), (t("btn_cancel"), None)],
+                cancel_value=None)
+            if answer is None:
+                return  # przerwano scalanie – nic nie zostało zmienione
+            choices[type_id] = answer
+        added, updated = doc.merge_from(other, choices)
+        doc.source = f"{doc.source} + {source}"
+        self._edit_populate()
+        self.info(t("edit_merged", added=added, updated=updated))
+
+    def _edit_load(self, source: str, merge: bool) -> None:
+        t = self.t
+        self._edit_close_editor(commit=True)
+        if merge and self.fav_doc is None:
+            return
+        if source == "device":
+            dev = self.ready_device()
+            if not dev or not self.adb:
+                self.warn(t("err_no_device"))
+                return
+            if not merge and not self._edit_can_replace():
+                return
+            try:
+                text = favorites.pull_from_device(self.adb, dev.serial)  # tymczasowa kopia na czas wczytania
+            except (AdbError, OSError) as e:
+                self.error(t("edit_err_read", err=str(e)))
+                return
+            if text is None:
+                self.warn(t("edit_no_file_device", path=self._fav_device_display()))
+                return
+            self._edit_deliver(text, t("edit_src_device", dev=dev.name), merge)
+        elif source == "file":
+            if not merge and not self._edit_can_replace():
+                return
+            start = self.cfg.last_edit_file
+            path = filedialog.askopenfilename(
+                initialdir=os.path.dirname(start) if start else None,
+                filetypes=[(t("fav_xml_filetype"), "*.fav.xml *.xml"), ("*", "*.*")],
+            )
+            if not path:
+                return
+            try:
+                text = favorites._read_text(Path(path))
+            except OSError as e:
+                self.error(t("edit_err_read", err=str(e)))
+                return
+            self.cfg.last_edit_file = path
+            self.cfg.save()
+            self._edit_deliver(text, os.path.normpath(path), merge)
+        else:
+            if not merge and not self._edit_can_replace():
+                return
+            start = self.r_file_var.get()
+            path = filedialog.askopenfilename(
+                initialdir=os.path.dirname(start) if start else self.dest_var.get() or None,
+                filetypes=[("AutoMapa backup", "*.7z *.zip *.tar.gz *.tgz *.tar.xz *.txz"), ("*", "*.*")],
+            )
+            if not path:
+                return
+            arch = Path(path)
+
+            def work(prog, log, cancel):
+                prog(t("edit_load_backup"), None)
+                member = favedit.find_member(archive.list_archive(arch))
+                if member is None:
+                    raise AdbError(t("edit_no_fav_backup"))
+                tmp = Path(tempfile.mkdtemp(prefix="amm_fav_"))
+                try:
+                    return favorites._read_text(archive.extract_member(arch, member, tmp, cancel))
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+            self._start_op(t("edit_load_backup"), work,
+                           lambda text: self._edit_deliver(text, t("edit_src_backup", name=arch.name), merge))
+
+    # ---- zapis ---------------------------------------------------------
+    def _edit_save_file(self) -> None:
+        t, doc = self.t, self.fav_doc
+        self._edit_close_editor(commit=True)
+        if doc is None:
+            return
+        path = filedialog.asksaveasfilename(
+            initialfile="default.fav.xml", defaultextension=".xml",
+            filetypes=[(t("fav_xml_filetype"), "*.fav.xml"), ("*", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            doc.save(Path(path))
+        except OSError as e:
+            self.error(str(e))
+            return
+        self._edit_update_status()
+        self.info(t("edit_saved", path=os.path.normpath(path)))
+
+    def _edit_send(self) -> None:
+        t, doc = self.t, self.fav_doc
+        self._edit_close_editor(commit=True)
+        dev = self.ready_device()
+        if doc is None:
+            return
+        if not dev or not self.adb:
+            self.warn(t("err_no_device"))
+            return
+        shown = self._fav_device_display()
+        xml = doc.serialize()
+        serial = dev.serial
+
+        def work() -> str:
+            backup = favorites.backup_device_file(self.adb, serial)
+            favorites.push_to_device(self.adb, serial, xml)
+            text = t("edit_sent", path=shown)
+            if backup is not None:
+                text += chr(10) * 2 + t("edit_sent_backup", path=os.path.normpath(str(backup)))
+            return text
+
+        longest = (t("edit_sent", path=shown) + chr(10) * 2 + t("edit_sent_backup", path=os.path.normpath(
+            str(favorites.backup_dir() / "default.fav.xml.20260101-000000"))))
+        result = dialogs.run_task(
+            self, t("edit_send_confirm", dev=dev.name, path=shown), longest, work, t("edit_sending"),
+            {"confirm": t("confirm"), "done": t("info"), "error": t("error")},
+            {"yes": t("btn_yes"), "no": t("btn_no"), "ok": t("btn_ok")},
+            lambda e: t("fav_dev_err", err=str(e)))
+        if result == "ok":
+            doc.dirty = False
+            self._edit_update_status()
+
+    # ------------------------------------------------------------------
+    # strona: Ulubione -> Konwertuj (.fav -> .fav.xml)
+    # ------------------------------------------------------------------
+    def _build_convert(self, page) -> None:
+        t, p = self.t, self.pal
+        self._title(page, "page_convert")
+        info = self._card(page)
+        self._wl(info, t("fav_intro")).grid(row=0, column=0, sticky="w")
+
+        card = self._card(page)
+        ttk.Label(card, text=t("fav_src"), style="CardH3.TLabel").grid(row=0, column=0, sticky="w", pady=(0, px(8)))
+        self._path_row(card, 1, self.fav_var, self._browse_fav)
+        self._wl(card, style="CardMuted.TLabel", textvariable=self.fav_info).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+
+        dest = self._card(page)
+        ttk.Label(dest, text=t("fav_dest"), style="CardH3.TLabel").grid(row=0, column=0, sticky="w", pady=(0, px(8)))
+        self._path_row(dest, 1, self.fav_out_var, self._browse_fav_out)
+
+        bar = tk.Frame(page, background=p.bg)
+        bar.pack(fill="x", pady=(px(2), px(14)))
+        self.btn_convert = self._btn(bar, t("btn_convert"), self._on_convert, accent=True, bg=p.bg, minwidth=120)
+        self.btn_convert.pack(side="left")
+
+    def _fav_path(self) -> Optional[Path]:
+        text = self.fav_var.get().strip().strip('"')
+        if not text:
+            return None
+        p = Path(text)
+        return p if p.is_file() else None
+
+    def _browse_fav(self) -> None:
+        start = self.fav_var.get()
+        path = filedialog.askopenfilename(
+            initialdir=os.path.dirname(start) if start else None,
+            filetypes=[(self.t("fav_filetype"), "*.fav"), ("*", "*.*")],
+        )
+        if path:
+            self.fav_var.set(os.path.normpath(path))
+
+    def _browse_fav_out(self) -> None:
+        start = self.fav_out_var.get()
+        path = filedialog.asksaveasfilename(
+            initialdir=os.path.dirname(start) if start else None,
+            initialfile=os.path.basename(start) if start else "default.fav.xml",
+            defaultextension=".xml",
+            filetypes=[(self.t("fav_xml_filetype"), "*.fav.xml"), ("*", "*.*")],
+        )
+        if path:
+            self.fav_out_var.set(os.path.normpath(path))
+
+    def _on_fav_changed(self) -> None:
+        t = self.t
+        src = self._fav_path()
+        if src is None:
+            self.fav_info.set(t("fav_choose"))
+            return
+        self.fav_out_var.set(str(favorites.default_output(src)))
+        try:
+            n = len(favorites.parse_fav(src))
+        except (favorites.FavError, OSError, ValueError) as e:
+            self.fav_info.set(t("fav_info_bad", err=str(e)))
+        else:
+            self.fav_info.set(t("fav_info_ok", name=src.name, n=n))
+
+    def _on_convert(self) -> None:
+        t = self.t
+        src = self._fav_path()
+        if src is None:
+            self.warn(t("fav_err_src"))
+            return
+        out = self.fav_out_var.get().strip().strip('"')
+        if not out:
+            self.warn(t("fav_err_dest"))
+            return
+        dest = Path(out)
+        if dest.exists() and not self.ask(t("fav_confirm_overwrite", path=str(dest)), kind="warning"):
+            return
+        try:
+            result, n = favorites.convert_file(src, dest)
+        except (favorites.FavError, OSError, ValueError) as e:
+            self.error(t("fav_err_convert", err=str(e)))
+            return
+        self.cfg.last_fav_file = str(src)
+        self.cfg.save()
+        self.info(t("fav_done", n=n, path=str(result)))
+        dev = self.ready_device()
+        if dev and self.adb:
+            self._offer_device_update(dev, favorites.parse_fav(src))
+
+    def _offer_device_update(self, dev: Device, new: list) -> None:
+        """Po konwersji proponuje zaktualizowanie default.fav.xml w pamięci wewnętrznej urządzenia."""
+        t = self.t
+        shown = f"{t('storage_where_internal')}: " + favorites.device_path().removeprefix("/sdcard/")
+        if not self.ask(t("fav_dev_offer", dev=dev.name, path=shown)):
+            return
+        serial = dev.serial
+        notes: list[str] = []
+        try:
+            old_text = favorites.pull_from_device(self.adb, serial)
+            tree = None
+            if old_text is not None:
+                try:
+                    tree = favorites.parse_xml(old_text)
+                except favorites.FavError:
+                    notes.append(t("fav_dev_replace_note"))
+            if tree is None:
+                xml_text = favorites.build_xml(new)  # brak pliku albo nie da się go scalić – zastępujemy
+                total = len(new)
+            else:
+                conflicts = favorites.core_conflicts(tree, new)
+                overwrite = False
+                if conflicts:
+                    names = ", ".join(t(f"fav_type_{c}") for c in conflicts)
+                    overwrite = bool(self.ask(t("fav_dev_overwrite_core", names=names), kind="warning"))
+                total = favorites.merge(tree, new, overwrite)
+                xml_text = favorites.serialize(tree)
+        except (AdbError, OSError, favorites.FavError) as e:
+            self.error(t("fav_dev_err", err=str(e)))
+            return
+
+        def work() -> str:
+            backup = favorites.backup_device_file(self.adb, serial)
+            favorites.push_to_device(self.adb, serial, xml_text)
+            parts = [t("fav_dev_done", path=shown, n=total)] + notes
+            if backup is not None:
+                parts.append(t("edit_sent_backup", path=os.path.normpath(str(backup))))
+            return (chr(10) * 2).join(parts)
+
+        longest = (chr(10) * 2).join([t("fav_dev_done", path=shown, n=total)] + notes + [t("edit_sent_backup", path=os.path.normpath(
+            str(favorites.backup_dir() / "default.fav.xml.20260101-000000")))])
+        dialogs.run_task(
+            self, t("fav_dev_working", dev=dev.name, path=shown), longest, work, t("edit_sending"),
+            {"confirm": t("fav_dev_title"), "done": t("info"), "error": t("error")},
+            {"yes": t("btn_yes"), "no": t("btn_no"), "ok": t("btn_ok")},
+            lambda e: t("fav_dev_err", err=str(e)), autostart=True)
 
     # ------------------------------------------------------------------
     # strona: Ustawienia
@@ -1447,9 +2993,29 @@ class App:
         serial = dev.serial
 
         def work(prog, log, cancel):
-            return install.run_install(self.adb, serial, apk, prog, log, cancel, t)
+            try:
+                return install.run_install(self.adb, serial, apk, prog, log, cancel, t)
+            except install.DowngradeError:
+                return install.DOWNGRADE  # decyzję o odinstalowaniu podejmuje użytkownik (w wątku GUI)
 
-        self._start_op(t("op_install"), work, lambda _: self.info(t("done_install")))
+        def done(result):
+            if result is install.DOWNGRADE:
+                self._offer_reinstall(apk, serial)
+            else:
+                self.info(t("done_install"))
+
+        self._start_op(t("op_install"), work, done)
+
+    def _offer_reinstall(self, apk: Path, serial: str) -> None:
+        """Android nie pozwala na obniżenie wersji – proponujemy odinstalowanie obecnej i instalację wybranej."""
+        t = self.t
+        if not self.ask(t("confirm_reinstall", name=apk.name), kind="warning"):
+            return
+
+        def work(prog, log, cancel):
+            install.run_reinstall(self.adb, serial, apk, prog, log, cancel, t)
+
+        self._start_op(t("op_reinstall"), work, lambda _: self.info(t("done_install")))
 
     # ------------------------------------------------------------------
     # wgrywanie map
@@ -1618,13 +3184,21 @@ class App:
         btn_pair = self._btn(row3, t("wifi_pair"), lambda: None)
         btn_pair.pack(side="left")
 
+        FLine(pad, p).pack(fill="x", pady=px(12))
+        head(t("wifi_qr_head"))
+        hint(t("wifi_qr_hint"))
+        row4 = tk.Frame(pad, background=p.card)
+        row4.pack(anchor="w", pady=px(8))
+        btn_qr = self._btn(row4, t("wifi_qr_show"), lambda: None)
+        btn_qr.pack(side="left")
+
         ttk.Label(pad, textvariable=out, style="Card.TLabel", wraplength=W, justify="left").pack(anchor="w", pady=(px(10), 0))
         frow = tk.Frame(footer, background=p.bg)
         frow.pack(fill="x", padx=px(24), pady=px(16))
         self._btn(frow, t("btn_close"), dlg.destroy, accent=True, bg=p.bg, minwidth=110).pack(side="right")
         dlg.bind("<Escape>", lambda e: dlg.destroy())
 
-        all_btns = (btn_enable, btn_conn, btn_disc, btn_pair)
+        all_btns = (btn_enable, btn_conn, btn_disc, btn_pair, btn_qr)
 
         def run(fn: Callable[[], str]) -> None:
             out.set(t("wifi_working"))
@@ -1642,7 +3216,7 @@ class App:
                         return
                     out.set(translate_adb_message(msg, t))
                     btn_enable.configure(state="normal" if (usb and ip) else "disabled")
-                    for b in (btn_conn, btn_disc, btn_pair):
+                    for b in (btn_conn, btn_disc, btn_pair, btn_qr):
                         b.configure(state="normal")
                     self._wake.set()
 
@@ -1670,7 +3244,100 @@ class App:
         btn_disc.configure(command=lambda: run(lambda: self.adb.disconnect(addr.get().strip())[1]))
         btn_pair.configure(command=lambda: run(lambda: self.adb.pair(paddr.get().strip(), pcode.get().strip())[1])
                            if valid(paddr.get().strip()) else out.set(t("wifi_need_addr")))
+        def do_qr() -> None:
+            self._open_qr_pair(dlg, out)
+            self._wake.set()
+
+        btn_qr.configure(command=do_qr)
         dialogs.show(self, dlg)
+
+    def _open_qr_pair(self, parent_dlg: tk.Toplevel, out: tk.StringVar) -> None:
+        """Okno z kodem QR: telefon (Debugowanie bezprzewodowe -> Sparuj urządzenie za pomocą kodu QR) skanuje
+        kod, ogłasza się w sieci (mDNS), a aplikacja paruje się z nim i łączy."""
+        t, p = self.t, self.pal
+        if not self.adb:
+            return
+        alphabet = string.ascii_letters + string.digits
+        name = "studio-" + "".join(secrets.choice(alphabet) for _ in range(10))
+        password = "".join(secrets.choice(alphabet) for _ in range(12))
+        matrix = qr.make_matrix(f"WIFI:T:ADB;S:{name};P:{password};;")
+
+        dlg, body, footer = dialogs.make_shell(self, t("wifi_qr_title"))
+        pad = tk.Frame(body, background=p.card)
+        pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
+        ttk.Label(pad, text=t("wifi_qr_title"), style="CardH3.TLabel").pack(anchor="w")
+        ttk.Label(pad, text=t("wifi_qr_steps"), style="CardMuted.TLabel", wraplength=px(420), justify="left").pack(
+            anchor="w", pady=(px(4), px(12)))
+        quiet, n = 4, len(matrix)
+        cell = max(px(7), 1)
+        size = (n + 2 * quiet) * cell
+        canvas = tk.Canvas(pad, width=size, height=size, background="white", highlightthickness=0, borderwidth=0)
+        canvas.pack(pady=(0, px(12)))
+        for r, row in enumerate(matrix):  # ciemne moduły; łączymy sąsiednie w poziome pasy
+            c = 0
+            while c < n:
+                if row[c]:
+                    start = c
+                    while c < n and row[c]:
+                        c += 1
+                    canvas.create_rectangle((start + quiet) * cell, (r + quiet) * cell, (c + quiet) * cell,
+                                            (r + quiet + 1) * cell, fill="black", outline="black")
+                else:
+                    c += 1
+        status = tk.StringVar(value=t("wifi_qr_waiting"))
+        ttk.Label(pad, textvariable=status, style="Card.TLabel", wraplength=px(420), justify="left").pack(anchor="w")
+
+        cancel = threading.Event()
+        closed = threading.Event()
+        frow = tk.Frame(footer, background=p.bg)
+        frow.pack(fill="x", padx=px(24), pady=px(16))
+
+        def close() -> None:
+            closed.set()
+            cancel.set()
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        btn_close = self._btn(frow, t("btn_cancel"), close, accent=True, bg=p.bg, minwidth=110)
+        btn_close.pack(side="right")
+        dlg.bind("<Escape>", lambda e: close())
+        dlg.protocol("WM_DELETE_WINDOW", close)
+
+        def work() -> None:
+            try:
+                ok, msg = self.adb.pair_by_qr(
+                    name, password, cancel, 120,
+                    on_status=lambda s: self.post(lambda: dlg.winfo_exists() and status.set(t("wifi_qr_pairing"))))
+            except Cancelled:
+                return
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+
+            def fin() -> None:
+                if closed.is_set():
+                    return
+                if msg == "timeout":
+                    text = t("wifi_qr_timeout")
+                else:
+                    text = translate_adb_message(msg.replace("no-connect-service", ""), t)
+                    if msg.endswith("no-connect-service"):
+                        text += "\n" + t("wifi_qr_noconnect")
+                    if not ok and not text:
+                        text = t("wifi_qr_failed")
+                if dlg.winfo_exists():
+                    dlg.destroy()
+                out.set(text)
+                self._wake.set()
+
+            self.post(fin)
+
+        threading.Thread(target=work, daemon=True).start()
+        dialogs.show(self, dlg)
+        cancel.set()
+        try:
+            parent_dlg.grab_set()
+        except tk.TclError:
+            pass
 
     def _open_disable(self) -> None:
         t, p = self.t, self.pal

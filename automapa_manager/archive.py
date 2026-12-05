@@ -230,6 +230,38 @@ def list_archive(path: Path) -> dict[str, Optional[int]]:
     return result
 
 
+def extract_member(path: Path, member: str, dest: Path, cancel=None) -> Path:
+    """Wypakowuje z archiwum jeden plik (``member`` – nazwa wpisu z ``list_archive``) do ``dest``."""
+    fmt = format_of(path)
+    dest.mkdir(parents=True, exist_ok=True)
+    if fmt == "zip":
+        with zipfile.ZipFile(path) as zf:
+            zf.extract(member, dest)  # zipfile usuwa ".." i ścieżki bezwzględne
+    elif fmt in ("tar.gz", "tar.xz"):
+        with tarfile.open(path, "r:*") as tf:
+            m = tf.getmember(member)
+            try:
+                tf.extract(m, dest, filter="data")
+            except TypeError:  # Python < 3.12
+                tf.extract(m, dest)
+    else:
+        exe = find_7z_exe()
+        py7zr = _py7zr()
+        if py7zr is not None:
+            with py7zr.SevenZipFile(path, "r") as z:
+                z.extract(path=dest, targets=[member])
+        elif exe:
+            rc = _run_ext([exe, "x", "-y", f"-o{dest}", str(path), member], None, cancel)
+            if rc not in (0, 1):
+                raise RuntimeError(f"7z zakończył się kodem {rc}")
+        else:
+            raise RuntimeError("Brak obsługi 7z (zainstaluj 7-Zip lub py7zr).")
+    out = dest / member.replace("\\", "/")
+    if not out.is_file():
+        raise RuntimeError(f"Nie wypakowano pliku: {member}")
+    return out
+
+
 def extract(path: Path, dest: Path, progress: Progress, cancel=None) -> None:
     """Rozpakowuje archiwum do ``dest`` (z postępem 0..1, jeśli to możliwe)."""
     fmt = format_of(path)

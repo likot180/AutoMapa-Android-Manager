@@ -61,6 +61,7 @@ _("st_nodev_detail",
   "2.  Settings → System → Developer options → turn on “USB debugging”.\n"
   "3.  After connecting the cable choose the USB mode “File transfer” and accept the “Allow USB debugging?” prompt "
   "(tick “Always allow from this computer”).")
+_("instr_video", "Obejrzyj poradnik:", "Watch the tutorial:")
 _("instr_wifi_title", "Debugowanie przez Wi-Fi (Android 11+)", "Debugging over Wi-Fi (Android 11+)")
 _("st_nodev_wifi",
   "Opcje programisty → „Debugowanie bezprzewodowe”, następnie użyj przycisku „Wi-Fi…” powyżej.",
@@ -216,6 +217,25 @@ _("wifi_pair_code", "Kod:", "Code:")
 _("wifi_pair", "Sparuj", "Pair")
 _("wifi_working", "Trwa wykonywanie…", "Working…")
 _("wifi_need_addr", "Podaj adres w formacie IP:port.", "Enter an address as IP:port.")
+_("wifi_qr_head", "4. Sparuj kodem QR (Android 11+, jednorazowo)", "4. Pair with a QR code (Android 11+, one time)")
+_("wifi_qr_hint",
+  "Szybsza alternatywa dla ręcznego wpisywania adresu i kodu. Telefon i komputer muszą być w tej samej sieci Wi-Fi.",
+  "A faster alternative to typing the address and code. The phone and the computer must be on the same Wi-Fi network.")
+_("wifi_qr_show", "Pokaż kod QR…", "Show QR code…")
+_("wifi_qr_title", "Parowanie kodem QR", "Pairing with a QR code")
+_("wifi_qr_steps",
+  "Na telefonie: Opcje programisty → Debugowanie bezprzewodowe → „Sparuj urządzenie za pomocą kodu QR” "
+  "i zeskanuj poniższy kod.",
+  "On the phone: Developer options → Wireless debugging → “Pair device with QR code” and scan the code below.")
+_("wifi_qr_waiting", "Oczekiwanie na zeskanowanie kodu…", "Waiting for the code to be scanned…")
+_("wifi_qr_pairing", "Kod zeskanowany – trwa parowanie i łączenie…", "Code scanned – pairing and connecting…")
+_("wifi_qr_timeout",
+  "Nie wykryto telefonu w ciągu 2 minut. Sprawdź, czy telefon jest w tej samej sieci Wi-Fi, i spróbuj ponownie.",
+  "The phone was not detected within 2 minutes. Check that it is on the same Wi-Fi network and try again.")
+_("wifi_qr_noconnect",
+  "Sparowano, ale nie udało się automatycznie połączyć. Użyj sekcji 2 z adresem IP i portem widocznym w „Debugowanie bezprzewodowe”.",
+  "Paired, but the automatic connection failed. Use section 2 with the IP address and port shown in “Wireless debugging”.")
+_("wifi_qr_failed", "Parowanie nie powiodło się.", "Pairing failed.")
 
 # --- komunikaty adb (okno Wi-Fi) -------------------------------------------
 _("adbmsg_connected", "Połączono z {addr}.", "Connected to {addr}.")
@@ -308,6 +328,14 @@ _("inst_hint_signature",
   "This version is signed differently from the installed one. To install it you must first uninstall the current app "
   "(data in Android/obb may be deleted – make a backup first).")
 _("inst_hint_downgrade", "System nie zezwala na obniżenie wersji tej aplikacji.", "The system does not allow downgrading this app.")
+_("confirm_reinstall",
+  "Android nie pozwala zainstalować starszej wersji nad nowszą ({name}).\n\nMożna odinstalować obecną wersję AutoMapy (z zachowaniem jej danych, jeśli system na to pozwala) i zainstalować wybraną. System może przy tym usunąć folder Android/obb z mapami i danymi użytkownika – najpierw zrób kopię zapasową (Kopia zapasowa → Utwórz).\n\nOdinstalować obecną wersję i zainstalować starszą?",
+  "Android does not allow installing an older version over a newer one ({name}).\n\nYou can uninstall the current AutoMapa (keeping its data if the system allows it) and install the selected version. The system may also delete the Android/obb folder with your maps and user data – make a backup first (Backup → Create).\n\nUninstall the current version and install the older one?")
+_("op_reinstall", "Odinstalowywanie i instalowanie starszej wersji…", "Uninstalling and installing the older version…")
+_("p_uninstall", "Odinstalowywanie obecnej wersji…", "Uninstalling the current version…")
+_("log_uninstall", "Odinstalowywanie obecnej wersji z zachowaniem danych (użytkownik {user}).", "Uninstalling the current version, keeping its data (user {user}).")
+_("err_uninstall", "Nie udało się odinstalować obecnej wersji:\n{out}", "Could not uninstall the current version:\n{out}")
+_("err_reinstall_failed", "Obecna wersja została odinstalowana, ale instalacja wybranego pliku się nie powiodła:\n{err}\n\nZainstaluj AutoMapę ponownie (np. z automapa.pl), a potem przywróć dane z kopii zapasowej.", "The current version was uninstalled, but installing the selected file failed:\n{err}\n\nInstall AutoMapa again (e.g. from automapa.pl) and restore your data from the backup.")
 _("inst_hint_storage", "Brak miejsca w pamięci urządzenia.", "Not enough storage on the device.")
 _("inst_hint_parse", "Plik APK jest uszkodzony lub niepełny.", "The APK file is damaged or incomplete.")
 _("inst_hint_sdk", "Ta wersja wymaga nowszego Androida.", "This version requires a newer Android.")
@@ -325,6 +353,178 @@ _("err_busy_settings", "Zmiany wyglądu są możliwe po zakończeniu operacji.",
 _("nav_install_prog", "Program", "App")
 _("nav_install_maps", "Mapy", "Maps")
 _("nav_about", "O programie", "About")
+
+# --- Ulubione: konwerter .fav -> .fav.xml ---------------------------------
+_("nav_favorites", "Punkty ulubione", "Favorite points")
+_("nav_favorites_convert", "Konwertuj", "Convert")
+_("page_convert", "Konwersja ulubionych", "Convert favorites")
+_("fav_intro",
+  "Konwertuje plik ulubionych w starym formacie .fav (zwykle default.fav) na format .fav.xml "
+  "(zawsze default.fav.xml), którego używa nowa wersja AutoMapy.",
+  "Converts a favorites file in the old .fav format (usually default.fav) to the .fav.xml format "
+  "(always default.fav.xml) used by the new version of AutoMapa.")
+_("fav_src", "Plik .fav", ".fav file")
+_("fav_dest", "Plik wynikowy .fav.xml", "Output .fav.xml file")
+_("fav_choose", "Wybierz plik .fav.", "Choose a .fav file.")
+_("fav_info_ok", "{name}: liczba punktów ulubionych: {n}.", "{name}: number of favorite points: {n}.")
+_("fav_info_bad", "Nie można odczytać pliku: {err}", "The file cannot be read: {err}")
+_("fav_filetype", "Ulubione AutoMapy (.fav)", "AutoMapa favorites (.fav)")
+_("fav_xml_filetype", "Ulubione AutoMapy (.fav.xml)", "AutoMapa favorites (.fav.xml)")
+_("btn_convert", "Konwertuj", "Convert")
+_("fav_err_src", "Wybierz istniejący plik .fav.", "Choose an existing .fav file.")
+_("fav_err_dest", "Podaj ścieżkę pliku wynikowego.", "Enter the output file path.")
+_("fav_confirm_overwrite", "Plik już istnieje i zostanie zastąpiony:\n{path}\n\nKontynuować?",
+  "The file already exists and will be replaced:\n{path}\n\nContinue?")
+_("fav_dev_offer",
+  "Aplikacja jest połączona z urządzeniem: {dev}.\n\nCzy zaktualizować plik default.fav.xml na urządzeniu?\n{path}\n\n"
+  "Punkty z nowego pliku zostaną scalone z obecnymi (punkty, które są tylko na urządzeniu, zostaną zachowane). "
+  "Jeśli pliku na urządzeniu nie ma albo nie da się go scalić, nowy plik nadpisze obecny. "
+  "Na czas kopiowania aplikacja AutoMapa zostanie zatrzymana.",
+  "The app is connected to the device: {dev}.\n\nUpdate default.fav.xml on the device?\n{path}\n\n"
+  "Points from the new file will be merged with the existing ones (points that exist only on the device are kept). "
+  "If the file does not exist on the device or cannot be merged, the new file will overwrite the current one. "
+  "AutoMapa will be stopped while the file is copied.")
+_("fav_dev_overwrite_core",
+  "Na urządzeniu istnieją już pozycje: {names}.\n\nCzy nadpisać je pozycjami z nowego pliku?\n\n"
+  "Tak – nadpisz.\nNie – zachowaj obecne pozycje z urządzenia.",
+  "These entries already exist on the device: {names}.\n\nOverwrite them with the entries from the new file?\n\n"
+  "Yes – overwrite.\nNo – keep the current entries from the device.")
+_("nav_favorites_edit", "Edytuj", "Edit")
+_("page_edit", "Edycja ulubionych", "Edit favorites")
+_("edit_intro",
+  "Wczytaj plik default.fav.xml z urządzenia, z komputera albo z kopii zapasowej, a potem edytuj punkty ulubione "
+  "w tabeli i zapisz plik, wyślij go na urządzenie albo wyeksportuj do CSV.",
+  "Load default.fav.xml from the device, from the computer or from a backup, then edit the favorite points in the "
+  "table and save the file, send it to the device or export it to CSV.")
+_("edit_load_head", "Wczytaj plik default.fav.xml", "Load default.fav.xml")
+_("btn_edit_device", "Z urządzenia", "From device")
+_("btn_edit_file", "Z pliku…", "From file…")
+_("btn_edit_backup", "Z kopii zapasowej…", "From backup…")
+_("edit_status_none", "Nie wczytano jeszcze żadnego pliku.", "No file has been loaded yet.")
+_("edit_status", "Źródło: {src}\nLiczba punktów: {n}{dirty}", "Source: {src}\nNumber of points: {n}{dirty}")
+_("edit_dirty", "  (są niezapisane zmiany)", "  (there are unsaved changes)")
+_("edit_src_device", "pamięć wewnętrzna urządzenia ({dev})", "internal storage of the device ({dev})")
+_("edit_hint",
+  "Kliknij dwukrotnie komórkę, aby ją edytować. Nazwę typu i kolekcję wybierasz z listy. "
+  "Współrzędne: szerokość, długość geograficzna (np. 52.1953, 20.694261).",
+  "Double-click a cell to edit it. Choose the type name and the collection from the list. "
+  "Coordinates: latitude, longitude (e.g. 52.1953, 20.694261).")
+_("edit_col_name", "Nazwa", "Name")
+_("edit_col_desc", "Opis", "Description")
+_("edit_col_addr", "Adres", "Address")
+_("edit_col_coords", "Współrzędne geograficzne", "Coordinates")
+_("edit_col_type", "Nazwa typu", "Type name")
+_("edit_col_coll", "Kolekcja", "Collection")
+_("csv_type_id", "Typ ID", "Type ID")
+_("csv_type_name", "Typ nazwa", "Type name")
+_("tip_map_sel", "Pokaż zaznaczone punkty na mapie", "Show the selected points on the map")
+_("btn_edit_map", "Pokaż na mapie", "Show on map")
+_("edit_map_title", "Ulubione punkty AutoMapy", "AutoMapa favorite points")
+_("edit_map_none", "Brak punktów ze współrzędnymi do pokazania na mapie.", "There are no points with coordinates to show on the map.")
+_("edit_map_skipped", "Pominięto punkty bez współrzędnych: {n}.", "Points without coordinates were skipped: {n}.")
+_("edit_map_count", "Punkty na mapie: {n}.", "Points on the map: {n}.")
+_("btn_map_browser", "Otwórz w przeglądarce", "Open in browser")
+_("edit_search", "Szukaj:", "Search:")
+_("tip_search_clear", "Wyczyść wyszukiwanie", "Clear the search")
+_("edit_shown", "Widoczne po filtrowaniu: {m} z {n}", "Shown after filtering: {m} of {n}")
+_("edit_found", "Znaleziono: {m} z {n}", "Found: {m} of {n}")
+_("tip_add", "Dodaj punkt", "Add a point")
+_("tip_import", "Importuj punkty z pliku CSV, GPX lub KML", "Import points from a CSV, GPX or KML file")
+_("edit_add_title", "Nowy punkt ulubiony", "New favorite point")
+_("edit_add_name", "Nazwa", "Name")
+_("edit_add_btn", "Dodaj", "Add")
+_("edit_add_need_name", "Podaj nazwę punktu.", "Enter the name of the point.")
+_("edit_add_hint", "Wymagane są nazwa i współrzędne geograficzne (szerokość, długość, np. 52.1953, 20.694261).",
+  "The name and the coordinates (latitude, longitude, e.g. 52.1953, 20.694261) are required.")
+_("edit_type_used_new",
+  "Typ „{type}” jest już wykorzystany dla punktu „{point}”.\n\nCzy użyć go dla nowego punktu? Punkt „{point}” otrzyma wtedy typ „{other}”.",
+  "The type “{type}” is already used by the point “{point}”.\n\nUse it for the new point? The point “{point}” will then get the type “{other}”.")
+_("edit_coll_del_title", "Usuń kolekcję", "Delete collection")
+_("edit_coll_del_empty", "Usunąć kolekcję „{name}”?", "Delete the collection “{name}”?")
+_("edit_coll_del_warn",
+  "Kolekcja „{name}” zawiera punkty ({n}). Usunięcie kolekcji usunie również te punkty.\n\n"
+  "Możesz przenieść je do innej kolekcji, a dopiero potem usunąć kolekcję.",
+  "The collection “{name}” contains {n} point(s). Deleting the collection will delete these points as well.\n\n"
+  "You can move them to another collection first and then delete the collection.")
+_("edit_coll_del_move_to", "Przenieś punkty do kolekcji:", "Move the points to the collection:")
+_("edit_coll_del_btn_move", "Przenieś i usuń kolekcję", "Move and delete collection")
+_("edit_coll_del_btn_all", "Usuń kolekcję i punkty", "Delete collection and points")
+_("tip_delete", "Usuń zaznaczone punkty", "Delete the selected points")
+_("tip_move", "Przenieś zaznaczone punkty do kolekcji", "Move the selected points to a collection")
+_("tip_save_sel", "Zapisz zaznaczone punkty do pliku", "Save the selected points to a file")
+_("edit_sel_count", "Zaznaczono: {n}", "Selected: {n}")
+_("edit_delete_confirm", "Usunąć zaznaczone punkty ({n})?", "Delete the selected points ({n})?")
+_("edit_saved_selection", "Zapisano zaznaczone punkty: {n}.\n\n{path}", "Selected points saved: {n}.\n\n{path}")
+_("edit_name_locked",
+  "Nazwa punktu typu „{type}” nie może być zmieniona.\n\nZmiana nazwy wymaga zmiany typu na „{other}”. "
+  "Czy zmienić typ i edytować nazwę?",
+  "The name of a point of the type “{type}” cannot be changed.\n\nRenaming requires changing the type to “{other}”. "
+  "Change the type and edit the name?")
+_("edit_merge_conflict_title", "Powtórzony typ", "Duplicate type")
+_("edit_merge_conflict",
+  "Typ „{type}” występuje w obu plikach dla różnych punktów:\n• obecny: „{cur}”\n• dołączany: „{new}”\n\n"
+  "Którego użyć? Drugi punkt zostanie zachowany z typem „{other}”.",
+  "The type “{type}” is used in both files for different points:\n• current: “{cur}”\n• added: “{new}”\n\n"
+  "Which one to use? The other point is kept with the type “{other}”.")
+_("edit_use_current", "Użyj obecnego", "Use current")
+_("edit_use_added", "Użyj dołączanego", "Use added")
+_("edit_merged", "Dołączono punkty: {added}, zaktualizowano: {updated}.", "Points added: {added}, updated: {updated}.")
+_("edit_new_coll","+ Nowa kolekcja…", "+ New collection…")
+_("edit_coll_title", "Nowa kolekcja", "New collection")
+_("edit_coll_prompt", "Nazwa nowej kolekcji:", "Name of the new collection:")
+_("edit_coll_dup", "Kolekcja o takiej nazwie już istnieje.", "A collection with this name already exists.")
+_("edit_coords_bad", "Podaj współrzędne jako szerokość i długość geograficzną, np. 52.1953, 20.694261.",
+  "Enter the coordinates as latitude and longitude, e.g. 52.1953, 20.694261.")
+_("edit_type_used",
+  "Typ „{type}” jest już wykorzystany dla punktu „{point}”.\n\nCzy zmienić? Punkt „{point}” otrzyma wtedy typ "
+  "„{other}”, a edytowany punkt typ „{type}”.",
+  "The type “{type}” is already used by the point “{point}”.\n\nChange it? The point “{point}” will then get the type "
+  "“{other}” and the edited point will get the type “{type}”.")
+_("edit_point_unnamed", "(bez nazwy, id {id})", "(unnamed, id {id})")
+_("edit_discard", "Są niezapisane zmiany. Wczytać inny plik i je utracić?",
+  "There are unsaved changes. Load another file and discard them?")
+_("edit_no_file_device", "Na urządzeniu nie ma pliku default.fav.xml:\n{path}",
+  "There is no default.fav.xml file on the device:\n{path}")
+_("edit_no_fav_backup", "W tej kopii zapasowej nie ma pliku default.fav.xml (katalog Data).",
+  "This backup does not contain default.fav.xml (the Data folder).")
+_("edit_err_read", "Nie można odczytać pliku: {err}", "The file cannot be read: {err}")
+_("edit_load_backup", "Wczytywanie pliku z kopii zapasowej…", "Loading the file from the backup…")
+_("edit_src_backup", "kopia zapasowa ({name})", "backup ({name})")
+_("btn_edit_save", "Zapisz do pliku…", "Save to file…")
+_("btn_edit_send", "Wyślij na urządzenie", "Send to device")
+_("btn_edit_csv", "Eksportuj do…", "Export to…")
+_("edit_send_confirm",
+  "Zapisać zmieniony plik w urządzeniu: {dev}?\n{path}\n\nNowy plik nadpisze obecny. "
+  "Na czas kopiowania aplikacja AutoMapa zostanie zatrzymana.",
+  "Save the edited file to the device: {dev}?\n{path}\n\nThe new file will overwrite the current one. "
+  "AutoMapa will be stopped while the file is copied.")
+_("edit_saved", "Zapisano plik:\n{path}", "The file was saved:\n{path}")
+_("edit_sent", "Plik został zapisany na urządzeniu:\n{path}", "The file was saved on the device:\n{path}")
+_("fav_dev_working", "Aktualizowanie pliku w urządzeniu: {dev}" + chr(10) + "{path}", "Updating the file on the device: {dev}" + chr(10) + "{path}")
+_("fav_dev_title", "Aktualizacja pliku", "File update")
+_("edit_sending", "Kopiowanie pliku na urządzenie…", "Copying the file to the device…")
+_("edit_sent_backup", "Poprzednia wersja pliku z urządzenia została zachowana:\n{path}", "The previous version of the file from the device was saved:\n{path}")
+_("edit_csv_saved", "Wyeksportowano punkty: {n}.\n\nZapisano: {path}", "Points exported: {n}.\n\nSaved: {path}")
+_("edit_csv_filetype", "Plik CSV", "CSV file")
+_("fav_type_unknown", "Typ {n}", "Type {n}")
+_("fav_type_4", "Szkoła", "School")
+_("fav_type_5", "Trening", "Training")
+_("fav_type_6", "Zajęcia", "Classes")
+_("fav_type_7", "Przedszkole", "Kindergarten")
+_("fav_type_8", "Działka", "Plot")
+_("fav_type_63", "Inne", "Other")
+_("fav_type_1", "Dom", "Home")
+_("fav_type_2", "Praca", "Work")
+_("fav_type_3", "Samochód", "Car")
+_("fav_dev_replace_note", "Obecnego pliku z urządzenia nie udało się odczytać, więc nowy plik go zastąpił.",
+  "The current file on the device could not be read, so the new file replaced it.")
+_("fav_dev_done", "Zaktualizowano plik na urządzeniu:\n{path}\n\nLiczba punktów w pliku: {n}.",
+  "The file on the device was updated:\n{path}\n\nNumber of points in the file: {n}.")
+_("fav_dev_err", "Nie udało się zaktualizować pliku na urządzeniu: {err}",
+  "Could not update the file on the device: {err}")
+_("fav_err_convert", "Konwersja nie powiodła się: {err}", "The conversion failed: {err}")
+_("fav_done", "Przekonwertowano punkty ulubione: {n}.\n\nZapisano: {path}",
+  "Favorite points converted: {n}.\n\nSaved: {path}")
 _("page_prog", "Instalacja programu", "Install the app")
 _("page_maps", "Wgrywanie map", "Upload maps")
 _("page_about", "O programie", "About")
@@ -451,3 +651,48 @@ def system_language() -> str:
     except Exception:
         pass
     return "en"
+_("edit_coll_color", "Kolor kolekcji:", "Collection color:")
+_("tip_delete_collection", "Usuń kolekcję", "Delete collection")
+_("tip_edit_collection", "Edytuj kolekcję", "Edit collection")
+_("edit_coll_edit_title", "Edycja kolekcji", "Edit collection")
+_("edit_coll_name", "Nazwa kolekcji:", "Collection name:")
+_("edit_add_new", "Nowy punkt", "New point")
+_("edit_add_device", "Punkty z urządzenia", "Points from the device")
+_("edit_add_file", "Punkty z pliku…", "Points from a file…")
+_("edit_add_backup", "Punkty z kopii…", "Points from a backup…")
+_("edit_gpx_filetype", "Plik GPX", "GPX file")
+_("edit_kml_filetype", "Plik KML", "KML file")
+_("imp_title", "Import punktów ({fmt})", "Import points ({fmt})")
+_("imp_intro",
+  "Plik: {file}\nSprawdź podgląd danych i dopasuj pola AutoMapy do kolumn pliku. Potrzebne są współrzędne; "
+  "gdy brakuje nazwy, użyty zostanie opis albo współrzędne.",
+  "File: {file}\nCheck the data preview and match the AutoMapa fields to the columns of the file. The coordinates "
+  "are required; when the name is missing, the description or the coordinates are used.")
+_("imp_header_row", "Pierwszy wiersz zawiera nagłówki kolumn", "The first row contains column headers")
+_("imp_preview", "Podgląd pliku (pierwsze wiersze: {n} z {total})", "File preview (first rows: {n} of {total})")
+_("imp_map_head", "Dopasowanie pól", "Field mapping")
+_("imp_none", "(nie importuj)", "(do not import)")
+_("imp_f_name", "Nazwa", "Name")
+_("imp_f_desc", "Opis", "Description")
+_("imp_f_coords", "Współrzędne (jedna kolumna)", "Coordinates (one column)")
+_("imp_f_lat", "Szerokość geogr.", "Latitude")
+_("imp_f_lon", "Długość geogr.", "Longitude")
+_("imp_f_type", "Typ (ID lub nazwa)", "Type (ID or name)")
+_("imp_f_coll", "Kolekcja", "Collection")
+_("imp_default_coll", "Kolekcja dla punktów bez kolekcji w pliku:", "Collection for points without one in the file:")
+_("imp_skip_dups", "Pomiń duplikaty (ta sama nazwa i współrzędne)", "Skip duplicates (same name and coordinates)")
+_("imp_need_coords", "Wskaż kolumnę ze współrzędnymi albo kolumny szerokości i długości geograficznej.",
+  "Choose the coordinates column or the latitude and longitude columns.")
+_("imp_summary",
+  "Do zaimportowania: {n}. Pominięto: bez poprawnych współrzędnych {bad}, duplikaty {dup}. "
+  "Typ zmieniony na „Inne” (typ już użyty): {dem}.",
+  "To import: {n}. Skipped: without valid coordinates {bad}, duplicates {dup}. "
+  "Type changed to “Other” (type already used): {dem}.")
+_("imp_note_gpx", "Pominięto elementy tras i śladów: {n}.", "Route and track elements skipped: {n}.")
+_("imp_note_kml", "Pominięto obiekty bez punktu (linie, wielokąty): {n}.", "Objects without a point (lines, polygons) skipped: {n}.")
+_("imp_note_csv", "", "")
+_("imp_btn", "Importuj", "Import")
+_("imp_done", "Zaimportowano punkty: {n}.", "Points imported: {n}.")
+_("imp_err_read", "Nie można odczytać pliku: {err}", "The file cannot be read: {err}")
+_("imp_empty", "W pliku nie znaleziono punktów do zaimportowania.", "No points to import were found in the file.")
+_("imp_col_fallback", "Kolumna {n}", "Column {n}")

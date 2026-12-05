@@ -20,7 +20,7 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
 
 ## Tabs
 
-- **Connection** – device status (USB and Wi-Fi), refresh, instructions for enabling USB debugging when no device is found, **Wi-Fi…** (TCP/IP mode over USB, connect by address, Android 11+ pairing) and
+- **Connection** – device status (USB and Wi-Fi), refresh, instructions for enabling USB debugging when no device is found, **Wi-Fi…** (TCP/IP mode over USB, connect by address, Android 11+ pairing by code or by scanning a QR code) and
   **Turn off debugging…** (USB debugging, developer options, wireless debugging).
 - **Backup → Create** – "Everything" (the whole `/Android/obb/pl.aqurat.automapa/AutoMapa`) or selected items:
   Data, Settings, Colors, Routes, Trace (the old name Trase is recognised too), Sound, Maps, AutoMapa.lic, with sizes.
@@ -33,6 +33,9 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
   (`adb install -r -t -d -f --user <ID>`). The install targets the user active on screen (`am get-current-user`),
   because without `--user` Android may install the app for another account and it would be missing from the app
   list. Afterwards the package is verified and, if needed, repaired with `pm install-existing --user <ID>`.
+  If Android refuses an older version (`INSTALL_FAILED_VERSION_DOWNGRADE`), the app offers to uninstall the current version
+  (`pm uninstall -k`, keeping app data) and install the selected one; make a backup first, because the system may
+  remove the `Android/obb` folder.
   Links to automapa.pl (official APK) and apkpure.com (older versions; after installing those, downloading maps
   from inside the app may not work).
 - **Install → Maps** – choose a map ZIP (e.g. `aAM_Polska_2609_6.1774.zip`), choose the storage (internal or a
@@ -40,6 +43,11 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
   The map type is recognised automatically: by the name in `version.info`, then by archive contents (a single
   `PL.all.c` = Polska, several `XX.all.c` = Europe), finally by the ZIP file name. Missing folders are created and existing map files are deleted and replaced. Official maps: https://www.automapa.pl/nawigacja/pobierz
   (On Android `/sdcard` is the internal shared storage, not a memory card.)
+- **Favorite points → Edit** – load `default.fav.xml` from the device, a file or a backup (and merge more files), edit points
+  in a table (name, description, coordinates, type, collection), add points, sort, select with checkboxes, delete or move groups of points, delete collections, choose collection colors, import from CSV/GPX/KML with field mapping, export to CSV/GPX/KML, save to a file, show points on a built-in OpenStreetMap map (or in the browser with Leaflet),
+  send to the device (the previous device file is backed up first) or export to CSV.
+- **Favorite points → Convert** – converts a favorites file in the old `.fav` format (usually `default.fav`) to `.fav.xml`
+  (always `default.fav.xml`); the result is saved next to the source file by default.
 - **Settings** – language (system/Polish/English), theme (system/light/dark), archive format, operation log
   on/off (off by default; when on, it is hidden by default and can be shown in the progress bar).
   The configuration is stored in `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).

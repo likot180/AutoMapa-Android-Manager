@@ -27,6 +27,8 @@ class Config:
     last_restore_file: str = ""
     last_apk_file: str = ""
     last_map_file: str = ""
+    last_fav_file: str = ""
+    last_edit_file: str = ""
     console: str = "off"  # on | off – konsola (dziennik operacji)
     console_collapsed: str = "1"  # 1 = ukryta w panelu postępu
 

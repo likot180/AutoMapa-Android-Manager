@@ -6,6 +6,7 @@ obrazków RGBA (supersampling 4x, czysty Python) i składane na płótnie.
 from __future__ import annotations
 
 import base64
+import contextlib
 import math
 import struct
 import sys
@@ -32,6 +33,47 @@ def init_scale(root: tk.Misc) -> None:
 
 def px(value: float) -> int:
     return max(int(round(value * _scale)), 1)
+
+
+_freeze_depth = 0
+
+
+@contextlib.contextmanager
+def frozen(widget):
+    """Wstrzymuje rysowanie okna na czas przebudowy układu (Windows: WM_SETREDRAW), a potem odświeża je za
+    jednym razem. Dzięki temu przy zmianie strony nie widać „niedorysowanych” kontrolek (ciemnych bloków)."""
+    global _freeze_depth
+    hwnd = user32 = None
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            top = widget.winfo_toplevel()
+            hwnd = user32.GetParent(top.winfo_id()) or top.winfo_id()
+        except Exception:  # noqa: BLE001
+            hwnd = None
+    if hwnd and _freeze_depth == 0:
+        try:
+            user32.SendMessageW(hwnd, 0x000B, 0, 0)  # WM_SETREDRAW = FALSE
+        except Exception:  # noqa: BLE001
+            hwnd = None
+    _freeze_depth += 1
+    try:
+        yield
+        try:
+            widget.update_idletasks()  # układ liczony przy wstrzymanym rysowaniu
+        except tk.TclError:
+            pass
+    finally:
+        _freeze_depth -= 1
+        if hwnd and _freeze_depth == 0:
+            try:
+                user32.SendMessageW(hwnd, 0x000B, 1, 0)  # WM_SETREDRAW = TRUE
+                # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
+                user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ----------------------------------------------------------------------
@@ -251,6 +293,31 @@ class FLine(tk.Frame):
 # ----------------------------------------------------------------------
 # przycisk
 # ----------------------------------------------------------------------
+def draw_focus_ring(canvas: tk.Canvas, w: int, h: int, r: int, color: str) -> None:
+    """Biała (w jasnym motywie czarna) ramka fokusu klawiatury, jak w ustawieniach Windows 11."""
+    try:
+        if canvas.focus_get() is not canvas:
+            return
+    except (KeyError, tk.TclError):
+        return
+    x0, y0, x1, y1 = 1, 1, w - 2, h - 2
+    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
+           x0, y1 - r, x0, y0 + r, x0, y0]
+    canvas.create_polygon(pts, smooth=True, outline=color, fill="", width=max(px(2), 2), tags="focusring")
+
+
+def attach_focus(widget: tk.Canvas, repaint: Callable, activate: Optional[Callable] = None) -> None:
+    """Pozwala przechodzić do kontrolki klawiszem Tab (rysuje ramkę), a Spacja/Enter ją uruchamiają.
+    Kliknięcie myszą zdejmuje ramkę, bo fokus wraca do okna."""
+    widget.configure(takefocus=1)
+    widget.bind("<FocusIn>", lambda e: repaint(), add="+")
+    widget.bind("<FocusOut>", lambda e: repaint(), add="+")
+    widget.bind("<ButtonPress-1>", lambda e: widget.winfo_toplevel().focus_set(), add="+")
+    if activate is not None:
+        widget.bind("<space>", lambda e: activate(), add="+")
+        widget.bind("<Return>", lambda e: activate(), add="+")
+
+
 class FButton(tk.Canvas):
     def __init__(self, parent, pal: theme.Palette, text: str, command: Optional[Callable] = None,
                  accent: bool = False, bg: Optional[str] = None, minwidth: int = 0, subtle: bool = False):
@@ -265,6 +332,7 @@ class FButton(tk.Canvas):
         self.bind("<ButtonPress-1>", lambda e: self._set(down=True))
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Configure>", lambda e: self._paint())
+        attach_focus(self, self._paint)  # Spacja i Enter są obsługiwane niżej
         self.bind("<space>", lambda e: self._invoke())
         self.bind("<Return>", lambda e: self._invoke())
         self._paint()
@@ -308,6 +376,7 @@ class FButton(tk.Canvas):
             outline = p.ctrl_border
         draw_round(self, 0, 0, w, h, px(4), fill, outline)
         self.create_text(w // 2, h // 2, text=self._text, fill=fg, font=self._font)
+        draw_focus_ring(self, w, h, px(4), p.fg)
         self.configure(cursor="arrow" if disabled else "hand2")
 
     def configure(self, cnf=None, **kw):  # type: ignore[override]
@@ -353,6 +422,30 @@ def _check_image(p: theme.Palette, checked: bool, hover: bool, disabled: bool, c
     return render(("check", checked, hover, disabled, card_bg, p.name), s + gap, s, shapes)
 
 
+def tree_check_image(p: theme.Palette, checked: bool):
+    """Pole wyboru w tabeli (ten sam wygląd co FCheck). Zaznaczony wiersz ma tło akcentu, więc znacznik jest odwrócony."""
+    if not checked or p.name == "dark":  # w ciemnym motywie zaznaczony wiersz jest ciemny – zwykły znacznik
+        return _check_image(p, checked, False, False, p.field)
+    s = px(20)
+    k = s / 20.0
+    shapes = [(p.accent_fg, _rrect(1 * k, 1 * k, 19 * k, 19 * k, 4 * k)),
+              (p.accent, _stroke([(5.6 * k, 10.4 * k), (8.8 * k, 13.6 * k), (14.6 * k, 6.8 * k)], 1.9 * k))]
+    return render(("treecheck", p.name), s + px(10), s, shapes)
+
+
+def color_dot_image(p: theme.Palette, color: str, selected: bool, size: int, margin: int):
+    """Wygładzone kółko z kolorem; zaznaczone ma obwódkę w kolorze tekstu (z przerwą od koloru)."""
+    w = size + 2 * margin
+    c = w / 2.0
+    r = size / 2.0
+    shapes = []
+    if selected:
+        outer = r + margin - 0.6
+        shapes += [(p.fg, _circle(c, c, outer)), (p.card, _circle(c, c, outer - 2.2))]
+    shapes.append((color, _circle(c, c, r)))
+    return render(("dot", color, selected, size, margin, p.name), w, w, shapes)
+
+
 def _radio_image(p: theme.Palette, checked: bool, hover: bool, disabled: bool, card_bg: str):
     s = px(20)
     k = s / 20.0
@@ -376,11 +469,15 @@ class _Toggle(tk.Label):
         self.pal, self.card_bg = pal, bg or pal.card
         self._state, self._hover = "normal", False
         super().__init__(parent, text=text, background=self.card_bg, foreground=pal.fg, font=theme.F["base"],
-                         compound="left", anchor="w", padx=0, pady=px(3), cursor="hand2", takefocus=1)
+                         compound="left", anchor="w", padx=0, pady=px(1), cursor="hand2", takefocus=1,
+                         highlightthickness=2, highlightbackground=self.card_bg, highlightcolor=pal.fg)
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<Button-1>", lambda e: self._click())
+        self.bind("<Button-1>", lambda e: (self.winfo_toplevel().focus_set(), self._click()))
         self.bind("<space>", lambda e: self._click())
+        # ramka fokusu klawiatury (Tab): kolor obramowania zmieniany jawnie, bez zależności od fokusu okna systemu
+        self.bind("<FocusIn>", lambda e: tk.Label.configure(self, highlightbackground=self.pal.fg))
+        self.bind("<FocusOut>", lambda e: tk.Label.configure(self, highlightbackground=self.card_bg))
 
     def _image(self, checked: bool):
         fn = _check_image if self.kind == "check" else _radio_image
@@ -516,16 +613,36 @@ class _Flyout(tk.Toplevel):
         self.configure(background=outer_bg)
         self.item_h, self.margin = px(38), px(6)
         n = len(owner.values)
-        self.w = max(owner.winfo_width(), px(160))
-        self.h = n * self.item_h + 2 * self.margin + px(2)
+        longest = max((theme.F['base'].measure(v) for v in owner.values), default=0)
+        self.dots = list(getattr(owner, "dot_colors", None) or [])  # kolor kropki przed nazwą (None = brak)
+        longest += px(22) if self.dots else 0
+        self.trash: dict = dict(getattr(owner, "trash", None) or {})  # indeks pozycji -> funkcja usuwająca
+        self.edit: dict = dict(getattr(owner, "edit", None) or {})  # indeks pozycji -> funkcja edytująca (ołówek)
+        # długie listy są przewijane (kółko myszy): widać co najwyżej 12 pozycji i mieszczących się na ekranie
+        self.rows = max(1, min(n, 12, (owner.winfo_screenheight() - px(200)) // self.item_h))
+        self.scrolling = n > self.rows
+        self.top = max(0, min(owner.index - self.rows // 2, n - self.rows)) if self.scrolling else 0
+        self.sb = px(12) if self.scrolling else 0  # miejsce na pasek przewijania
+        self.w = max(owner.winfo_width(), px(160), longest + px(52) + (px(34) if self.trash else 0) + (px(34) if self.edit else 0) + self.sb)
+        self.h = self.rows * self.item_h + 2 * self.margin + px(2)
         self.canvas = tk.Canvas(self, width=self.w, height=self.h, background=outer_bg, highlightthickness=0, borderwidth=0)
         self.canvas.pack()
-        self.hover = -1
+        self.hover = owner.index if getattr(owner, "_reopen_focus", False) else -1  # z klawiatury: od bieżącej pozycji
         self._draw()
         self.canvas.bind("<Motion>", self._motion)
-        self.canvas.bind("<Leave>", lambda e: self._set_hover(-1))
+        self.canvas.bind("<Leave>", lambda e: (self._tip_hide(), setattr(self, "_icon", None), self._set_hover(-1)))
         self.canvas.bind("<Button-1>", self._click)
+        self.canvas.bind("<MouseWheel>", lambda e: self._wheel(-1 if e.delta > 0 else 1))
+        self.canvas.bind("<Button-4>", lambda e: self._wheel(-1))
+        self.canvas.bind("<Button-5>", lambda e: self._wheel(1))
         self.bind("<Escape>", lambda e: self.close())
+        # obsługa klawiatury: strzałki, Home/End, PgUp/PgDn, Enter i Spacja wybierają pozycję
+        for seq, step in (("<Up>", -1), ("<Down>", 1), ("<Prior>", -self.rows), ("<Next>", self.rows)):
+            self.bind(seq, lambda e, d=step: self._key_move(d))
+        self.bind("<Home>", lambda e: self._key_move(-10 ** 6))
+        self.bind("<End>", lambda e: self._key_move(10 ** 6))
+        for seq in ("<Return>", "<KP_Enter>", "<space>"):
+            self.bind(seq, lambda e: self._key_choose())
         self._closed = False
         self._binds: list = []
         # Okno bez ramki nie dostaje wiarygodnego <FocusOut>, więc zamykamy je jawnie:
@@ -597,23 +714,139 @@ class _Flyout(tk.Toplevel):
         p, c = self.owner.pal, self.canvas
         c.delete("all")
         draw_round(c, 0, 0, self.w, self.h, px(8), p.flyout, p.flyout_border, tag="bg")
-        for i, text in enumerate(self.owner.values):
-            y0 = self.margin + px(1) + i * self.item_h
+        right = self.w - self.margin - self.sb  # prawa krawędź pozycji
+        for i in range(self.top, self.top + self.rows):
+            text = self.owner.values[i]
+            y0 = self.margin + px(1) + (i - self.top) * self.item_h
             selected = i == self.owner.index
             if selected or i == self.hover:
                 fill = p.nav_sel if selected else p.nav_hover
-                draw_round(c, self.margin, y0, self.w - self.margin, y0 + self.item_h - px(2), px(4), fill, tag="row")
+                draw_round(c, self.margin, y0, right, y0 + self.item_h - px(2), px(4), fill, tag="row")
             if selected:
                 draw_round(c, self.margin, y0 + px(9), self.margin + px(3), y0 + self.item_h - px(11), px(2), p.accent, tag="bar")
-            c.create_text(self.margin + px(14), y0 + (self.item_h - px(2)) // 2, text=text, anchor="w",
-                          fill=p.fg, font=theme.F["base"])
+            strong = i in getattr(self.owner, "emphasis", ())
+            if strong and i > self.top:
+                c.create_line(self.margin + px(8), y0 - px(1), right - px(8), y0 - px(1),
+                              fill=p.flyout_border)
+            tx = self.margin + px(14)
+            if i < len(self.dots) and self.dots[i]:
+                c.create_image(tx, y0 + (self.item_h - px(2)) // 2, anchor="w",
+                               image=color_dot_image(p, self.dots[i], False, px(10), 0))
+            if self.dots:
+                tx += px(22)
+            c.create_text(tx, y0 + (self.item_h - px(2)) // 2, text=text, anchor="w",
+                          fill=p.accent if strong else p.fg, font=theme.F["bold" if strong else "base"])
+            for name, x0 in self._slots(i).items():
+                hot = i == self.hover and self._icon == name
+                if hot:
+                    draw_round(c, x0, y0 + px(3), x0 + px(31), y0 + self.item_h - px(5), px(4), p.nav_sel, tag="icon")
+                glyph = self._GLYPHS[name][0 if theme.ICON_FAMILY else 1]
+                c.create_text(x0 + px(15), y0 + (self.item_h - px(2)) // 2, text=glyph, anchor="center",
+                              fill=p.accent if hot else p.muted,
+                              font=theme.F["icon"] if theme.ICON_FAMILY else theme.F["base"])
+        if self.scrolling:  # pasek przewijania
+            n, track = len(self.owner.values), self.rows * self.item_h
+            thumb = max(px(28), int(track * self.rows / n))
+            y = self.margin + px(1) + int((track - thumb) * self.top / (n - self.rows))
+            draw_round(c, self.w - self.margin - px(6), y + px(2), self.w - self.margin - px(3), y + thumb - px(2),
+                       px(2), p.muted, tag="sbar")
 
     def _index_at(self, y: int) -> int:
-        i = (y - self.margin - px(1)) // self.item_h
-        return int(i) if 0 <= i < len(self.owner.values) else -1
+        pos = (y - self.margin - px(1)) // self.item_h
+        return int(self.top + pos) if 0 <= pos < self.rows else -1
+
+    def _key_move(self, delta: int) -> None:
+        n = len(self.owner.values)
+        if n == 0:
+            return
+        cur = self.hover if self.hover >= 0 else (self.owner.index if delta > 0 else n)
+        if self.hover < 0 and 0 <= self.owner.index < n and abs(delta) == 1:
+            cur = self.owner.index - delta  # pierwszy klawisz ustawia podświetlenie na bieżącej pozycji
+        new = max(0, min(n - 1, cur + delta))
+        if new < self.top:
+            self.top = new
+        elif new >= self.top + self.rows:
+            self.top = new - self.rows + 1
+        self._icon = None
+        self.hover = new
+        self._draw()
+
+    def _key_choose(self) -> None:
+        i = self.hover
+        if 0 <= i < len(self.owner.values):
+            self.close()
+            self.owner.select(i, notify=True)
+
+    def _wheel(self, direction: int) -> None:
+        if not self.scrolling:
+            return
+        top = max(0, min(self.top + direction, len(self.owner.values) - self.rows))
+        if top != self.top:
+            self.top = top
+            self.hover = -2
+            self._draw()
+
+    _icon = None  # ikona pod kursorem: "trash", "edit" albo None
+    _GLYPHS = {"trash": ("\ue74d", "\u2715"), "edit": ("\ue70f", "\u270e")}
+
+    def _slots(self, i: int) -> dict:
+        """Położenia ikon przy pozycji i (od prawej: kosz, potem ołówek; bez kosza ołówek jest skrajny)."""
+        x = self.w - self.margin - self.sb - px(34)
+        slots = {}
+        if i in self.trash:
+            slots["trash"] = x
+            x -= px(34)
+        if i in self.edit:
+            slots["edit"] = x
+        return slots
+
+    def _icon_at(self, i: int, x: int):
+        for name, x0 in self._slots(i).items():
+            if x0 <= x < x0 + px(34):
+                return name
+        return None
+
+    _tip_win = None
+    _tip_job = None
+
+    def _tip_hide(self) -> None:
+        if self._tip_job is not None:
+            try:
+                self.after_cancel(self._tip_job)
+            except tk.TclError:
+                pass
+            self._tip_job = None
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+
+    def _tip_show(self, x: int, y: int, text: str) -> None:
+        self._tip_job = None
+        if self._closed or self._tip_win is not None:
+            return
+        p = self.owner.pal
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=text, background=p.flyout, foreground=p.fg, font=theme.F["small"], borderwidth=1,
+                 relief="solid", padx=px(8), pady=px(4)).pack()
+        win.geometry(f"+{x}+{y}")
+        self._tip_win = win
 
     def _motion(self, e) -> None:
-        self._set_hover(self._index_at(e.y))
+        i = self._index_at(e.y)
+        icon = self._icon_at(i, e.x)
+        if icon != self._icon:
+            self._icon = icon
+            self.hover = -2  # wymusza przerysowanie
+            self._tip_hide()
+            text = getattr(self.owner, "trash_tip" if icon == "trash" else "edit_tip", "") if icon else ""
+            if icon and text:
+                self._tip_job = self.after(450, lambda: self._tip_show(e.x_root + px(12), e.y_root + px(20), text))
+        self._set_hover(i)
 
     def _set_hover(self, i: int) -> None:
         if i != self.hover:
@@ -622,18 +855,38 @@ class _Flyout(tk.Toplevel):
 
     def _click(self, e) -> None:
         i = self._index_at(e.y)
-        if i >= 0:
+        if i < 0:
+            return
+        icon = self._icon_at(i, e.x)
+        if icon:
+            action = (self.trash if icon == "trash" else self.edit)[i]
             self.close()
-            self.owner.select(i, notify=True)
+            self.owner.after(10, lambda: action(i))
+            return
+        self.close()
+        self.owner.select(i, notify=True)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._tip_hide()
         self.owner._flyout = None
         for widget, seq, funcid in self._binds:
             try:
                 widget.unbind(seq, funcid)
+            except tk.TclError:
+                pass
+        if getattr(self.owner, "_reopen_focus", False):
+            try:
+                self.owner.focus_set()
+            except tk.TclError:
+                pass
+            self.owner._reopen_focus = False
+        hook = getattr(self.owner, "on_close", None)
+        if hook:  # z opóźnieniem, aby najpierw obsłużyć ewentualny wybór pozycji
+            try:
+                self.owner.after(60, hook)
             except tk.TclError:
                 pass
         try:
@@ -649,10 +902,19 @@ class FSelect(tk.Canvas):
                          highlightthickness=0, borderwidth=0, cursor="hand2")
         self.pal, self.values, self.index, self.on_change = pal, list(values), index, on_change
         self._hover, self._state, self._flyout = False, "normal", None
+        self.on_close: Optional[Callable[[], None]] = None
+        self.emphasis: tuple = ()  # indeksy pozycji wyróżnionych na liście
+        self.trash: dict = {}  # indeks pozycji -> funkcja usuwająca (ikona kosza na liście)
+        self.trash_tip = ""  # podpowiedź przy ikonie kosza
+        self.dot_colors: list = []  # kolory kropek przed pozycjami (kolekcje); None = bez kropki
+        self.edit: dict = {}  # indeks pozycji -> funkcja edytująca (ikona ołówka na liście)
+        self.edit_tip = ""
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<Button-1>", lambda e: self.open())
         self.bind("<Configure>", lambda e: self._paint())
+        attach_focus(self, self._paint, lambda: self.open(by_key=True))
+        self.bind("<Down>", lambda e: self.open(by_key=True))
 
     def _set_hover(self, v: bool) -> None:
         self._hover = v
@@ -669,17 +931,24 @@ class FSelect(tk.Canvas):
         draw_round(self, 0, 0, w, h, px(4), fill, p.ctrl_border)
         text = self.values[self.index] if 0 <= self.index < len(self.values) else ""
         fg = p.muted if disabled else p.fg
-        self.create_text(px(12), h // 2, text=text, anchor="w", fill=fg, font=theme.F["base"], width=w - px(46))
+        tx = px(12)
+        dot = self.dot_colors[self.index] if 0 <= self.index < len(self.dot_colors) else None
+        if dot:
+            self.create_image(tx, h // 2, anchor="w", image=color_dot_image(p, dot, False, px(10), 0))
+            tx += px(20)
+        self.create_text(tx, h // 2, text=text, anchor="w", fill=fg, font=theme.F["base"], width=w - px(46) - (tx - px(12)))
         cx, cy, d = w - px(18), h // 2, px(4)
         self.create_line(cx - d, cy - d // 2, cx, cy + d // 2 + 1, cx + d, cy - d // 2, fill=fg, width=max(px(1.6), 1),
                          capstyle="round", joinstyle="round")
+        draw_focus_ring(self, w, h, px(4), p.fg)
 
-    def open(self) -> None:
+    def open(self, by_key: bool = False) -> None:
         if self._state == "disabled" or not self.values:
             return
         if self._flyout is not None:
             self._flyout.close()
             return
+        self._reopen_focus = by_key  # otwarte z klawiatury: po zamknięciu listy fokus wraca do pola
         self._flyout = _Flyout(self)
 
     def select(self, i: int, notify: bool = False) -> None:
@@ -746,6 +1015,138 @@ class FEntry(tk.Canvas):
 
     def focus_set(self) -> None:  # type: ignore[override]
         self.entry.focus_set()
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Wyłączone pole jest wyszarzone i nie przyjmuje wpisywania."""
+        p = self.pal
+        self.entry.configure(state="normal" if enabled else "disabled", disabledforeground=p.muted,
+                             disabledbackground=p.input_fill)
+        self.configure(cursor="" if enabled else "arrow")
+
+
+class FSearch(FEntry):
+    """Pole wyszukiwania jak w Windows 11: lupa po lewej, przycisk czyszczenia (×) wewnątrz pola po prawej."""
+
+    def __init__(self, parent, pal: theme.Palette, textvariable: tk.StringVar, width: int = 280,
+                 bg: Optional[str] = None):
+        super().__init__(parent, pal, textvariable, width=width, bg=bg)
+        self._var = textvariable
+        icons = bool(theme.ICON_FAMILY)
+        font = theme.F["icon"] if icons else theme.F["base"]
+        self._lupe = self.create_text(px(18), px(18), text="" if icons else "⌕", fill=pal.muted, font=font)
+        self._x = self.create_text(0, px(18), text="" if icons else "×", fill=pal.muted, font=font,
+                                   state="hidden")
+        self.coords(self._win, px(36), px(18))
+        self._var.trace_add("write", lambda *a: self._sync())
+        self.bind("<Button-1>", self._click)
+
+    def _sync(self) -> None:
+        try:
+            self.itemconfigure(self._x, state="normal" if self._var.get() else "hidden")
+        except tk.TclError:
+            pass
+
+    def _on_configure(self, e) -> None:
+        if e.width != self._width:
+            self._width = e.width
+            self.itemconfigure(self._win, width=max(e.width - px(36) - px(40), 10))
+        self._shape.resize(e.width, e.height)
+        self.coords(self._focus_line, px(3), e.height - 1, e.width - px(3), e.height - 1)
+        self.coords(self._x, e.width - px(20), e.height // 2)
+        self.coords(self._lupe, px(18), e.height // 2)
+        for item in (self._lupe, self._x):
+            self.tag_raise(item)
+
+    def _click(self, e) -> None:
+        if self._var.get() and e.x >= self.winfo_width() - px(38):
+            self._var.set("")
+        self.entry.focus_set()
+
+
+class FScrollbar(tk.Canvas):
+    """Cienki suwak jak w ustawieniach Windows 11: w spoczynku wąska linia, po najechaniu myszą pogrubia się.
+
+    Ma ten sam interfejs co ttk.Scrollbar (``set(lo, hi)`` i wywołanie ``command``), więc zastępuje go wszędzie."""
+
+    def __init__(self, parent, pal: theme.Palette, orient: str = "vertical", command: Optional[Callable] = None,
+                 bg: Optional[str] = None):
+        self.vertical = orient == "vertical"
+        thick = px(14)
+        super().__init__(parent, background=bg or pal.bg, highlightthickness=0, borderwidth=0,
+                         width=thick if self.vertical else 1, height=1 if self.vertical else thick)
+        self.pal, self.command = pal, command
+        self.lo, self.hi = 0.0, 1.0
+        self._hover = self._drag = False
+        self._grab = 0.0
+        self.bind("<Configure>", lambda e: self._paint())
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def set(self, lo, hi) -> None:
+        self.lo, self.hi = float(lo), float(hi)
+        self._paint()
+
+    def get(self) -> tuple[float, float]:
+        return self.lo, self.hi
+
+    def _set_hover(self, v: bool) -> None:
+        self._hover = v
+        self._paint()
+
+    def _length(self) -> int:
+        return max(self.winfo_height() if self.vertical else self.winfo_width(), 1)
+
+    def _thumb(self) -> tuple[int, int]:
+        n = self._length()
+        size = max(int(n * (self.hi - self.lo)), px(28))
+        size = min(size, n)
+        start = int((n - size) * (self.lo / max(1.0 - (self.hi - self.lo), 1e-9))) if self.hi - self.lo < 1 else 0
+        return start, start + size
+
+    def _paint(self) -> None:
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4 or self.hi - self.lo >= 1.0:
+            return
+        p = self.pal
+        a, b = self._thumb()
+        wide = self._hover or self._drag
+        t = px(7) if wide else px(3)
+        color = p.muted if wide else p.check_border
+        if self.vertical:
+            x0 = (w - t) // 2
+            draw_round(self, x0, a, x0 + t, b, t // 2, color, tag="thumb")
+        else:
+            y0 = (h - t) // 2
+            draw_round(self, a, y0, b, y0 + t, t // 2, color, tag="thumb")
+
+    def _pos(self, e) -> int:
+        return e.y if self.vertical else e.x
+
+    def _press(self, e) -> None:
+        a, b = self._thumb()
+        pos = self._pos(e)
+        if a <= pos <= b:
+            self._drag, self._grab = True, pos - a
+            self._paint()
+        elif self.command:  # kliknięcie w tor: przewiń o stronę
+            self.command("scroll", -1 if pos < a else 1, "pages")
+
+    def _motion(self, e) -> None:
+        if not self._drag or not self.command:
+            return
+        a, b = self._thumb()
+        free = max(self._length() - (b - a), 1)
+        frac = (self._pos(e) - self._grab) / free
+        frac = min(max(frac, 0.0), 1.0)
+        self.command("moveto", frac * (1.0 - (self.hi - self.lo)))
+
+    def _release(self, _e) -> None:
+        self._drag = False
+        self._paint()
 
 
 # ----------------------------------------------------------------------
@@ -819,6 +1220,7 @@ class FLink(tk.Canvas):
         self.bind("<Leave>", lambda e: self._set(False))
         self.bind("<Button-1>", lambda e: self._open())
         self.bind("<Configure>", lambda e: self._paint())
+        attach_focus(self, self._paint, self._open)
 
     def _set(self, v: bool) -> None:
         self._hover = v
@@ -844,6 +1246,7 @@ class FLink(tk.Canvas):
         if self._hover:
             draw_round(self, 0, 0, w, h, px(4), p.ctrl_hover if p.name == "dark" else p.nav_hover)
         self.create_text(w // 2, h // 2, text=self.text, fill=p.accent, font=self._font)
+        draw_focus_ring(self, w, h, px(4), p.fg)
 
 
 class FImageLink(tk.Canvas):
@@ -858,6 +1261,7 @@ class FImageLink(tk.Canvas):
         self.bind("<Leave>", lambda e: self._set(False))
         self.bind("<Button-1>", lambda e: webbrowser.open(self.url))
         self.bind("<Configure>", lambda e: self._paint())
+        attach_focus(self, self._paint, lambda: webbrowser.open(self.url))
 
     def _set(self, v: bool) -> None:
         self._hover = v
@@ -870,6 +1274,7 @@ class FImageLink(tk.Canvas):
         if self._hover:
             draw_round(self, 0, 0, w, h, px(6), p.ctrl_hover if p.name == "dark" else p.nav_hover)
         self.create_image(w // 2, h // 2, image=self.image)
+        draw_focus_ring(self, w, h, px(6), p.fg)
 
 
 # ----------------------------------------------------------------------
@@ -885,6 +1290,7 @@ class NavItem(tk.Canvas):
         self.bind("<Enter>", lambda e: self._set(True))
         self.bind("<Leave>", lambda e: self._set(False))
         self.bind("<Configure>", lambda e: self._paint())
+        attach_focus(self, self._paint, command)
 
     def _set(self, v: bool) -> None:
         self._hover = v
@@ -915,3 +1321,74 @@ class NavItem(tk.Canvas):
         self.create_text(x, h // 2, text=self.text, fill=p.fg, font=theme.F["base"], anchor="w")
         if self.chevron:
             self.create_text(w - px(18), h // 2, text=self.chevron, fill=p.muted, font=theme.F["icon"])
+        draw_focus_ring(self, w, h, px(5), p.fg)
+
+
+# ----------------------------------------------------------------------
+# przycisk z ikoną i menu podręczne
+# ----------------------------------------------------------------------
+class FIconButton(FButton):
+    """Mały przycisk z ikoną (glif Segoe Fluent Icons; bez czcionki ikon – tekst zastępczy) i podpowiedzią."""
+
+    def __init__(self, parent, pal: theme.Palette, glyph: str, fallback: str, command: Optional[Callable] = None,
+                 bg: Optional[str] = None, tip: str = ""):
+        super().__init__(parent, pal, glyph if theme.ICON_FAMILY else fallback, command, bg=bg, subtle=True)
+        if theme.ICON_FAMILY:
+            self._font = theme.F["icon"]
+        self.configure(width=px(46))
+        self._tip, self._tip_win, self._tip_job = tip, None, None
+        self.bind("<Enter>", self._tip_schedule, add="+")
+        self.bind("<Leave>", self._tip_hide, add="+")
+        self.bind("<ButtonPress-1>", self._tip_hide, add="+")
+        self._paint()
+
+    def _tip_schedule(self, _e=None) -> None:
+        if self._tip and self._tip_job is None:
+            self._tip_job = self.after(500, self._tip_show)
+
+    def _tip_show(self) -> None:
+        self._tip_job = None
+        if self._tip_win is not None or not self._tip:
+            return
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        p = self.pal
+        tk.Label(win, text=self._tip, background=p.flyout, foreground=p.fg, font=theme.F["small"],
+                 borderwidth=1, relief="solid", padx=px(8), pady=px(4)).pack()
+        win.geometry(f"+{self.winfo_rootx()}+{self.winfo_rooty() + self.winfo_height() + px(4)}")
+        self._tip_win = win
+
+    def _tip_hide(self, _e=None) -> None:
+        if self._tip_job is not None:
+            try:
+                self.after_cancel(self._tip_job)
+            except tk.TclError:
+                pass
+            self._tip_job = None
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+
+
+def open_menu(anchor: tk.Widget, values: Sequence[str], on_pick: Callable[[int], None],
+              emphasis: tuple = (), trash: Optional[dict] = None, trash_tip: str = "",
+              edit: Optional[dict] = None, edit_tip: str = "", dot_colors: Optional[list] = None) -> None:
+    """Otwiera listę rozwijaną (jak w Ustawieniach) pod dowolnym widżetem; ``on_pick`` dostaje indeks pozycji."""
+    if getattr(anchor, "_flyout", None) is not None:
+        return
+    anchor.values = list(values)
+    anchor.index = -1
+    anchor.emphasis = emphasis
+    anchor.trash = trash or {}
+    anchor.trash_tip = trash_tip
+    anchor.edit = edit or {}
+    anchor.dot_colors = dot_colors or []
+    anchor.edit_tip = edit_tip
+    anchor._flyout = None
+    anchor.on_close = None
+    anchor.select = lambda i, notify=False: on_pick(i)
+    anchor._flyout = _Flyout(anchor)

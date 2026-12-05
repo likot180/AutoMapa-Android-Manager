@@ -53,6 +53,11 @@ DARK = Palette("dark", "#202020", "#2b2b2b", "#ffffff", "#a8a8a8", "#2b2b2b", "#
                "#2c2c2c", "#454545", "#4a4a4a", "#a0a0a0", "#232323")
 
 
+def selection_colors(p: "Palette") -> tuple[str, str]:
+    """Tło i tekst zaznaczonego wiersza tabeli (ciemny motyw: niemal czarne, jasny: kolor akcentu)."""
+    return ("#111111", p.fg) if p.name == "dark" else (p.accent, p.accent_fg)
+
+
 def system_theme() -> str:
     try:
         if sys.platform.startswith("win"):
@@ -180,6 +185,26 @@ def apply(root, mode: str) -> Palette:
                     lightcolor=p.input_border, darkcolor=p.input_border, width=10, gripcount=0, relief="flat")
     style.map("Vertical.TScrollbar", background=[("active", p.muted)])
 
+    # --- tabela (podgląd ulubionych) ---
+    from . import widgets
+
+    style.configure("Treeview", background=p.field, fieldbackground=p.field, foreground=p.fg,
+                    rowheight=widgets.px(28), bordercolor=p.input_border, lightcolor=p.field,
+                    darkcolor=p.field, font=F["base"], borderwidth=1)
+    # zaznaczenie wiersza: w ciemnym motywie niemal czarne (jasny akcent raził), w jasnym – akcent
+    sel_bg, sel_fg = selection_colors(p)
+    style.map("Treeview", background=[("selected", sel_bg)], foreground=[("selected", sel_fg)])
+    # bez wskaźnika rozwijania (tabele są płaskie): obrazek w kolumnie #0 (pola wyboru) wyrównuje się do lewej,
+    # tak samo jak obrazek w nagłówku
+    style.layout("Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Treeitem.image", {"side": "left", "sticky": ""}),
+        ("Treeitem.text", {"side": "left", "sticky": ""}),  # bez „Treeitem.focus” – ta ramka rysuje przerywaną linię
+    ]})])
+    style.configure("Treeview.Item", padding=(10, 1, 4, 1))  # 10 = 8 (odstęp nagłówka) + 2 (obramowanie)
+    style.configure("Treeview.Heading", background=p.button, foreground=p.fg, font=F["bold"], relief="flat",
+                    padding=(8, 6), bordercolor=p.input_border, lightcolor=p.button, darkcolor=p.button)
+    style.map("Treeview.Heading", background=[("active", p.button_hover)])
+
     # --- karty i etykiety ---
     style.configure("Card.TFrame", background=p.card, bordercolor=p.border, relief="solid", borderwidth=1)
     style.configure("CardInner.TFrame", background=p.card)
@@ -213,3 +238,4 @@ def set_titlebar(root, dark: bool) -> None:
                 break
     except Exception:
         pass
+

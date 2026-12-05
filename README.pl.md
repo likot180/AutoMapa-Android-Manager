@@ -25,7 +25,7 @@ Na telefonie włącz debugowanie USB (Opcje programisty) i zaakceptuj komunikat 
 ## Zakładki
 
 - **Połączenie** – status urządzenia (USB i Wi-Fi), odświeżanie, instrukcja włączenia debugowania USB (gdy nie
-  wykryto urządzenia), okno **Wi-Fi…** (tryb TCP/IP przez USB, połączenie z adresem, parowanie Android 11+)
+  wykryto urządzenia), okno **Wi-Fi…** (tryb TCP/IP przez USB, połączenie z adresem, parowanie Android 11+ kodem lub skanowaniem kodu QR)
   i **Wyłącz debugowanie…** (USB, opcje programisty, debugowanie bezprzewodowe).
 - **Kopia zapasowa → Utwórz** – „Wszystko” (cały `/Android/obb/pl.aqurat.automapa/AutoMapa`) albo wybrane
   pozycje: Data, Settings, Colors, Routes, Trace, Sound, Maps, AutoMapa.lic – z rozmiarami. Dane trafiają do katalogu tymczasowego, są pakowane (7z/zip/tar.gz/tar.xz) i katalog tymczasowy jest usuwany. Dla „Wszystko” i „Dane użytkownika” można dołączyć dane z pamięci Androida (`Android/data/pl.aqurat.automapa` oraz, o ile to możliwe, prywatne dane przez `run-as` – best effort).
@@ -33,10 +33,15 @@ Na telefonie włącz debugowanie USB (Opcje programisty) i zaakceptuj komunikat 
   (opcja „Zastąp istniejące katalogi”). Przed przywracaniem aplikacja jest zatrzymywana (`am force-stop`).
 - **Instalacja → Program** – wybór pliku APK i instalacja z nadpisaniem (`adb install -r -t -d -f --user <ID>`).
   Instalacja idzie jawnie dla użytkownika aktywnego na ekranie (`am get-current-user`), bo bez `--user` Android
-  potrafi zainstalować aplikację dla innego konta i wtedy nie ma jej na liście aplikacji. Po instalacji aplikacja sprawdza widoczność pakietu i w razie potrzeby wykonuje `pm install-existing --user <ID>`. Odnośniki do automapa.pl (oficjalny APK) i apkpure.com (starsze wersje – po ich instalacji pobieranie map z poziomu aplikacji może nie działać).
+  potrafi zainstalować aplikację dla innego konta i wtedy nie ma jej na liście aplikacji. Po instalacji aplikacja sprawdza widoczność pakietu i w razie potrzeby wykonuje `pm install-existing --user <ID>`. Gdy Android odrzuci starszą wersję (`INSTALL_FAILED_VERSION_DOWNGRADE`), aplikacja proponuje odinstalowanie obecnej (`pm uninstall -k`, z zachowaniem danych aplikacji) i zainstalowanie wybranej; najpierw zrób kopię zapasową, bo system może usunąć folder `Android/obb`. Odnośniki do automapa.pl (oficjalny APK) i apkpure.com (starsze wersje – po ich instalacji pobieranie map z poziomu aplikacji może nie działać).
 - **Instalacja → Mapy** – wybór pliku ZIP z mapą (np. `aAM_Polska_2609_6.1774.zip`), wybór nośnika (pamięć
   wewnętrzna lub wykryta karta pamięci) i wgranie do `<nośnik>/Android/obb/pl.aqurat.automapa/AutoMapa/Maps/<Polska|Europe>`. Rodzaj mapy aplikacja rozpoznaje sama: najpierw po nazwie w pliku `version.info`, potem po zawartości archiwum (jeden plik `PL.all.c` = Polska, wiele plików `XX.all.c` = Europe), na końcu po nazwie pliku ZIP. Brakujące katalogi są tworzone, a istniejące pliki mapy – usuwane i wgrywane od nowa. Mapy oficjalne: https://www.automapa.pl/nawigacja/pobierz (W Androidzie `/sdcard` to wewnętrzna pamięć współdzielona, a nie karta pamięci.)
 - **Ustawienia** – język (systemowy/polski/angielski), motyw (systemowy/jasny/ciemny), format archiwum, dziennik operacji włączony/wyłączony (domyślnie wyłączony; po włączeniu jest domyślnie ukryty i można go pokazać w pasku postępu). Konfiguracja: `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).
+- **Punkty ulubione → Edytuj** – wczytanie `default.fav.xml` z urządzenia, pliku lub kopii zapasowej (i scalanie kolejnych plików),
+  edycja punktów w tabeli (nazwa, opis, współrzędne, typ, kolekcja), dodawanie punktów, sortowanie, zaznaczanie polami wyboru, usuwanie i przenoszenie grup punktów, usuwanie kolekcji, kolory kolekcji, import z CSV/GPX/KML z dopasowaniem pól, eksport do CSV/GPX/KML, pokazanie punktów na wbudowanej mapie OpenStreetMap (lub w przeglądarce z Leaflet),
+  zapis do pliku, wysłanie na urządzenie (poprzedni plik z urządzenia jest wcześniej zachowywany w kopii) lub eksport do CSV.
+- **Punkty ulubione → Konwertuj** – konwersja pliku ulubionych w starym formacie `.fav` (zwykle `default.fav`) na `.fav.xml`
+  (zawsze `default.fav.xml`); wynik domyślnie trafia obok pliku źródłowego.
 - **O programie** – wersje aplikacji, ADB i 7-Zip, autor, licencje (jedno okno: AGPL aplikacji, wykaz dołączonych  składników i pełne teksty ich licencji), linki do wsparcia.
 
 Gdy trwa operacja, na dole okna (obok przycisków Ustawienia i O programie) pojawia się pasek postępu: nazwa
