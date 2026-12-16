@@ -19,7 +19,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Any, Callable, Optional
 
-from . import __version__, archive, backup, dialogs, favedit, favio, favmap, favorites, mapview, install, maps, qr, theme, widgets
+from . import __version__, archive, backup, dialogs, favedit, favio, favmap, favorites, geocode, mapview, install, maps, qr, theme, typeicons, widgets
 from .adb import ROOT, Adb, AdbError, Cancelled, Device
 from .config import Config
 from .i18n import I18n
@@ -219,6 +219,21 @@ class App:
     # ------------------------------------------------------------------
     # okna komunikatów w stylu aplikacji
     # ------------------------------------------------------------------
+    def _toggle_fullscreen(self, _e=None) -> None:
+        """F11: pełny ekran okna aplikacji."""
+        self.root.attributes("-fullscreen", not bool(self.root.attributes("-fullscreen")))
+
+    def dlg_parent(self):
+        """Okno nadrzędne dla okien dialogowych: podgląd mapy na pełnym ekranie zasłania aplikację, więc
+        formularze muszą się pokazać nad nim (a nie za nim)."""
+        win = getattr(self, "_map_win", None)
+        try:
+            if win is not None and win.winfo_exists() and win.attributes("-fullscreen"):
+                return win
+        except tk.TclError:
+            pass
+        return self.root
+
     def info(self, text: str, title: Optional[str] = None) -> None:
         dialogs.dialog(self, "info", title or self.t("info"), text, [(self.t("btn_ok"), True)])
 
@@ -427,6 +442,7 @@ class App:
             for seq in ("<Tab>", "<ISO_Left_Tab>"):
                 self.root.bind_all(seq, self._on_tab_key, add="+")
             self.root.bind_all("<Button-1>", lambda e: setattr(self, "_tab_nav", False), add="+")
+            self.root.bind("<F11>", self._toggle_fullscreen)
         self.scroll.pack(fill="both", expand=True)
         self._build_footer(content)
         container = ttk.Frame(self.scroll.inner, padding=(px(36), px(26), px(36), px(26)))
@@ -627,7 +643,7 @@ class App:
         for parent, children in PARENT_CHILDREN.items():
             chev = ""
             if theme.ICON_FAMILY:
-                chev = ICONS["chev_down"] if self._expanded[parent] else ICONS["chev_right"]
+                chev = "up" if self._expanded[parent] else "down"
             add(sb, parent, f"nav_{parent}", lambda pr=parent: self._toggle_parent(pr), chevron=chev)
             sub = tk.Frame(sb, background=p.bg)
             self.sub_frames[parent] = sub
@@ -652,7 +668,7 @@ class App:
             else:
                 sub.pack_forget()
             if theme.ICON_FAMILY:
-                self.nav[parent].set_chevron(ICONS["chev_down"] if expanded else ICONS["chev_right"])
+                self.nav[parent].set_chevron("up" if expanded else "down")
 
     def _toggle_parent(self, parent: str) -> None:
         with widgets.frozen(self.root):
@@ -985,6 +1001,8 @@ class App:
         self.edit_import_btn = FIconButton(tb, p, "", "↓", self._edit_import_menu, bg=p.card,
                                            tip=t("tip_import"))
         self.edit_import_btn.pack(side="left", padx=(0, px(4)))
+        self.edit_export_btn = FIconButton(tb, p, "", "↑", self._edit_export_menu, bg=p.card, tip=t("tip_export"))
+        self.edit_export_btn.pack(side="left", padx=(0, px(4)))
         tk.Frame(tb, background=p.border, width=1, height=px(22)).pack(side="left", padx=(px(6), px(10)))
         self.edit_tools = [
             FIconButton(tb, p, "", "×", self._edit_delete_selected, bg=p.card, tip=t("tip_delete")),
@@ -1000,30 +1018,73 @@ class App:
         self._edit_query = tk.StringVar()
         self._edit_query_job = None
         srow = tk.Frame(tbl, background=p.card)  # w szerokim oknie leży na prawo od ikon, w wąskim pod nimi
-        self.edit_search = FSearch(srow, p, self._edit_query, width=280, bg=p.card)
+        self.edit_search = FSearch(srow, p, self._edit_query, width=280, bg=p.card, placeholder=t("edit_search_hint"))
         self.edit_search.pack(side="right")
         # liczba trafień obok wyszukiwarki (stała szerokość – układ się nie przesuwa podczas pisania)
         self._edit_found = tk.StringVar()
-        ttk.Label(srow, textvariable=self._edit_found, style="CardMuted.TLabel", width=20,
-                  anchor="e").pack(side="right", padx=(0, px(10)))
+        found_lbl = ttk.Label(srow, textvariable=self._edit_found, style="CardMuted.TLabel", width=20, anchor="e")
+        found_lbl.pack(side="right", padx=(0, px(10)))
         self._edit_query.trace_add("write", lambda *a: self._edit_query_changed())
 
+        # wąskie okno: w pasku zostaje sama ikona lupy, a pole wyszukiwania rozwija się nad prawym górnym rogiem tabeli
+        search_open = [False]
+        search_btn = FIconButton(tb, p, "", "⌕", lambda: toggle_search(), bg=p.card, tip=t("edit_search_hint"))
+        narrow = [False]
+
+        def toggle_search(force: Optional[bool] = None) -> None:
+            search_open[0] = (not srow.winfo_ismapped()) if force is None else force
+            fit_search()
+            if search_open[0]:
+                self.edit_search.entry.focus_set()
+
+        def maybe_close(_e=None) -> None:
+            if narrow[0]:
+                toggle_search(False)
+
+        self.edit_search.entry.bind("<Escape>", lambda e: (self._edit_query.set(""), maybe_close()), add="+")
+
         def fit_search(_e=None) -> None:
-            """Wyszukiwarka: obok ikon, a gdy brakuje miejsca – w osobnym wierszu pod nimi (zawsze w granicach karty)."""
-            used = sum(w.winfo_reqwidth() + px(8) for w in tb.winfo_children())
+            """Wyszukiwarka: obok ikon, a gdy brakuje miejsca – ikona lupy rozwijająca pole nad tabelą."""
+            used = sum(w.winfo_reqwidth() + px(8) for w in tb.winfo_children() if w is not search_btn)
             total = tb.winfo_width() - px(14)  # prawa krawędź wyszukiwarki = prawa krawędź tabeli (bez paska przewijania)
-            extra = srow.winfo_children()[-1].winfo_reqwidth() + px(10)  # etykieta „Znaleziono”
+            extra = found_lbl.winfo_reqwidth() + px(10)  # etykieta „Znaleziono” (tylko w szerokim oknie)
             if total <= 1:
                 return
             if total - used >= px(280) + extra + px(16):
-                srow.grid(row=0, column=0, sticky="e", padx=(0, px(14)))
+                narrow[0] = False
+                if not found_lbl.winfo_manager():
+                    found_lbl.pack(side="right", padx=(0, px(10)))
+                search_btn.pack_forget()
+                srow.place_forget()
+                self.edit_search.pack_configure(padx=0)
+                srow.configure(padx=0, pady=0)
+                srow.grid(row=0, column=0, sticky="e", padx=(0, px(14)), pady=(0, px(8)))  # w osi z przyciskami
                 width = px(280)
             else:
-                srow.grid(row=1, column=0, sticky="e", pady=(0, px(8)), padx=(0, px(14)))
-                width = max(px(120), min(px(280), total - extra - px(8)))
+                if not narrow[0] and self._edit_query.get():
+                    search_open[0] = True  # filtr aktywny przy przejściu na wąski widok: pole zostaje widoczne
+                narrow[0] = True
+                if not found_lbl.winfo_manager():
+                    found_lbl.pack(side="right", padx=(0, px(10)))
+                srow.grid_remove()
+                if not search_btn.winfo_ismapped():
+                    search_btn.pack(side="right", padx=(0, px(4)), before=self.edit_add_btn)  # pierwsza: zawsze się mieści
+                if search_open[0]:
+                    # pasek w kolorze karty na całą szerokość tabeli (zasłania nagłówek i obramowanie, więc nie ma
+                    # widocznych rogów); pole wyszukiwania leży w nim po prawej, w osi z przyciskiem lupy
+                    srow.configure(padx=0, pady=px(6))
+                    self.edit_search.pack_configure(padx=(0, px(6)))
+                    srow.place(in_=frame, relx=0.0, x=-px(2), y=-px(6), relwidth=1.0, width=px(4), anchor="nw")
+                    srow.lift()
+                else:
+                    srow.place_forget()
+                width = max(px(120), min(px(280), frame.winfo_width() - extra - px(40)))
             if abs(int(self.edit_search.cget("width")) - width) > 2:
                 self.edit_search.configure(width=width)
 
+        # stała wysokość wiersza z przyciskami: wyszukiwarka (36 px) jest wyższa od przycisków, więc bez tego tabela
+        # przesuwała się w pionie przy przejściu między widokiem szerokim (pole w wierszu) a wąskim (pole zwinięte)
+        tbl.grid_rowconfigure(0, minsize=px(36) + px(8))
         tb.bind("<Configure>", fit_search)
 
         # ramka ma stałą wysokość i nie narzuca szerokości (propagacja wyłączona): tabela dopasowuje się do okna,
@@ -1038,7 +1099,9 @@ class App:
         self._edit_imgs = (widgets.tree_check_image(p, False), widgets.tree_check_image(p, True))
         tree.heading("#0", image=self._edit_imgs[0], anchor="w", command=self._edit_toggle_all)
         tree.column("#0", width=px(50), minwidth=px(50), stretch=False, anchor="center")
-        for col, width, least in zip(self.EDIT_COLS, (150, 200, 190, 100, 130), (130, 150, 170, 100, 110)):
+        # minimalna szerokość = szerokość bazowa: przy wąskim oknie kolumny się nie ściskają (nie ucinają treści), tylko
+        # pojawia się poziomy pasek przewijania
+        for col, width, least in zip(self.EDIT_COLS, (150, 200, 220, 110, 150), (150, 200, 220, 110, 150)):
             tree.heading(col, text=t(f"edit_col_{col}"), command=lambda c=col: self._edit_sort_by(c))
             tree.column(col, width=px(width), minwidth=px(least), stretch=True)
         vs = FScrollbar(frame, p, "vertical", tree.yview, bg=p.card)
@@ -1059,17 +1122,18 @@ class App:
         tree.bind("<Configure>", lambda e: self._edit_dots_later(), add="+")
         tree.bind("<ButtonRelease-1>", lambda e: self._edit_dots_later(), add="+")  # po zmianie szerokości kolumny
         tree.bind("<Delete>", lambda e: self._edit_delete_selected())
+        # paski przewijania odświeżane przy każdej zmianie rozmiaru i pokazaniu tabeli (pewność, że są narysowane)
+        tree.bind("<Configure>", lambda e: (hs.set(*tree.xview()), vs.set(*tree.yview())), add="+")
+        tree.bind("<Map>", lambda e: tree.after_idle(lambda: (hs.set(*tree.xview()), vs.set(*tree.yview()))))
         tree.bind("<Control-a>", lambda e: (tree.selection_set(tree.get_children()), "break")[1])
         self.edit_tree = tree
         self._wl(tbl, t("edit_hint"), "CardMuted.TLabel").grid(row=3, column=0, sticky="w", pady=(px(8), 0))
 
         bar = tk.Frame(holder, background=p.bg)
         bar.pack(fill="x", pady=(px(2), px(14)))
-        self.btn_edit_save = self._btn(bar, t("btn_edit_save"), self._edit_save_file, accent=True, bg=p.bg)
-        self.btn_edit_send = self._btn(bar, t("btn_edit_send"), self._edit_send, bg=p.bg)
-        self.btn_edit_csv = self._btn(bar, t("btn_edit_csv"), self._edit_export_menu, bg=p.bg)
+        self.btn_edit_send = self._btn(bar, t("btn_edit_send"), self._edit_send, accent=True, bg=p.bg)
         self.btn_edit_map = self._btn(bar, t("btn_edit_map"), lambda: self._edit_show_map(False), bg=p.bg)
-        for i, b in enumerate((self.btn_edit_save, self.btn_edit_send, self.btn_edit_csv, self.btn_edit_map)):
+        for i, b in enumerate((self.btn_edit_send, self.btn_edit_map)):
             b.pack(side="left", padx=(0 if i == 0 else px(8), 0))
         self._edit_populate()
 
@@ -1085,7 +1149,7 @@ class App:
         return (doc.name_of(el), doc.description_of(el), doc.coords_of(el),
                 self._type_label(doc.type_of(el)), self.DOT_PAD + labels[doc.collection_index(el)])
 
-    DOT_PAD = "\u2002\u2002\u2002"  # miejsce na kropkę koloru kolekcji (rysowaną nad komórką)
+    DOT_PAD = "\u2002" * 5  # miejsce na kółko z ikoną typu w kolorze kolekcji (rysowane nad komórką)
 
     def _edit_refresh_row(self, el) -> None:
         self._edit_dot_cache = None
@@ -1225,17 +1289,17 @@ class App:
         tree = self.edit_tree
         if not st or tree.yview() != st["yview"]:
             return  # zmieniły się wiersze – pełny układ zrobi _edit_place_dots
-        size = px(10)
+        size = px(22)
         try:
             bb = tree.bbox(st["iid0"], "coll")
         except tk.TclError:
             return
-        shown = bool(bb) and bb[0] >= 0 and bb[0] + px(8) + size <= tree.winfo_width()
+        shown = bool(bb) and bb[0] >= 0 and bb[0] + px(4) + size + px(4) <= tree.winfo_width()
         if shown and not st["labels"]:
             return  # kropki jeszcze nie były układane (kolumna była poza widokiem) – zrobi to pełny układ
         for lab, y in st["labels"]:
             if shown:
-                lab.place(x=bb[0] + px(8), y=y)
+                lab.place(x=bb[0] + px(4), y=y)
             else:
                 lab.place_forget()
 
@@ -1261,7 +1325,7 @@ class App:
         state = {"yview": tree.yview(), "iid0": None, "labels": []}
         try:
             if doc is not None and tree.winfo_ismapped():
-                size = px(10)
+                size = px(22)
                 sel = set(tree.selection())
                 sel_bg = theme.selection_colors(p)[0]
                 colors = self._edit_dot_colors()
@@ -1279,17 +1343,19 @@ class App:
                     x, y, w, h = bb
                     if y >= head:
                         break
-                    if x >= 0 and y >= head_h - 2 and x + px(8) + size <= tree.winfo_width():
-                        color = colors.get(id(doc.rows[int(iid)]), p.muted)
+                    if x >= 0 and y >= head_h - 2 and x + px(4) + size + px(4) <= tree.winfo_width():
+                        el = doc.rows[int(iid)]
+                        color = colors.get(id(el), p.muted)
+                        type_id = doc.type_of(el)
                         if used == len(self._edit_dots):
                             self._edit_dots.append(tk.Label(tree, borderwidth=0, highlightthickness=0))
                         lab = self._edit_dots[used]
                         bg = sel_bg if iid in sel else p.field
-                        if getattr(lab, "_dotstate", None) != (color, bg):  # nie zmieniaj obrazka, gdy się nie zmienił
-                            lab.configure(image=widgets.color_dot_image(p, color, False, size, 0), background=bg)
-                            lab._dotstate = (color, bg)
+                        if getattr(lab, "_dotstate", None) != (color, bg, type_id):  # nie zmieniaj obrazka bez potrzeby
+                            lab.configure(image=typeicons.type_dot_image(color, size, type_id), background=bg)
+                            lab._dotstate = (color, bg, type_id)
                         ypos = y + (h - size) // 2
-                        lab.place(x=x + px(8), y=ypos)
+                        lab.place(x=x + px(4), y=ypos)
                         state["labels"].append((lab, ypos))
                         state["iid0"] = state["iid0"] or iid
                         used += 1
@@ -1393,12 +1459,16 @@ class App:
             values = [self._type_label(tid) for tid in types]
             index, emphasis = types.index(doc.type_of(el)), ()
         else:
+            types = None
             labels = doc.collection_labels()
             values = labels + [t("edit_new_coll")]
             index, emphasis = doc.collection_index(el), (len(labels),)
         sel = FSelect(tree, p, values, index, on_change=lambda i: self._edit_select_chosen(iid, idx, i),
                       bg=p.field, width=170)
         sel.emphasis = emphasis
+        if idx == 3:
+            sel.type_ids = list(types)
+            sel._paint()
         if idx == 4:
             sel.trash = self._edit_coll_trash()
             sel.trash_tip = t("tip_delete_collection")
@@ -1541,7 +1611,7 @@ class App:
         if self.fav_doc is None:
             return
         kinds = ("csv", "gpx", "kml")
-        widgets.open_menu(self.btn_edit_csv, ["CSV", "GPX", "KML"], lambda i: self._edit_export(kinds[i]))
+        widgets.open_menu(self.edit_export_btn, ["CSV…", "GPX…", "KML…"], lambda i: self._edit_export(kinds[i]))
 
     def _edit_export_points(self, els: list) -> list[dict]:
         doc = self.fav_doc
@@ -1579,7 +1649,7 @@ class App:
             else:
                 points = self._edit_export_points(els)
                 fn = favio.export_gpx if kind == "gpx" else favio.export_kml
-                n = fn(Path(path), points, t("edit_map_title"))
+                n = fn(Path(path), points, t("edit_export_title"))
         except OSError as e:
             self.error(str(e))
             return
@@ -1775,29 +1845,15 @@ class App:
         if doc is None:
             return
         els = self._edit_selected() if selected_only else list(doc.rows)
-        labels = doc.collection_labels()
-        points, skipped = [], 0
-        for el in els:
-            geo = el.get("point_geo", "").split()
-            try:
-                lon, lat = float(geo[0]), float(geo[1])
-            except (IndexError, ValueError):
-                skipped += 1
-                continue
-            ci = doc.collection_index(el)
-            points.append({"lat": lat, "lon": lon, "name": doc.name_of(el), "desc": doc.description_of(el),
-                           "type": self._type_label(doc.type_of(el)), "coll": labels[ci], "coll_index": ci,
-                           "color": doc.collection_color(ci)})
-        if not points:
+        if not any(len(el.get("point_geo", "").split()) == 2 for el in els):
             self.warn(t("edit_map_none"))
             return
-        browser_labels = {"type": t("edit_col_type"), "desc": t("edit_col_desc"), "coll": t("edit_col_coll"),
-                          "coords": t("edit_col_coords")}
-        self._open_map_window(points, browser_labels, skipped)
+        self._open_map_window(els)
 
-    def _open_map_window(self, points: list[dict], browser_labels: dict, skipped: int) -> None:
-        """Okno z wbudowaną mapą; kolory punktów zależą od kolekcji."""
-        t, p = self.t, self.pal
+    def _open_map_window(self, els: list) -> None:
+        """Okno z wbudowaną mapą; kolory punktów zależą od kolekcji. Wyszukiwarki adresów i ulubionych oraz
+        przycisk dodawania punktu (w wyszukanym miejscu albo wskazanym na mapie)."""
+        t, p, doc = self.t, self.pal, self.fav_doc
         old = getattr(self, "_map_win", None)
         if old is not None:
             try:
@@ -1805,6 +1861,7 @@ class App:
             except tk.TclError:
                 pass
         win = tk.Toplevel(self.root)
+        win.withdraw()  # pokazane dopiero po ustawieniu paska tytułu (bez błysku jasnego paska)
         self._map_win = win
         win.title(t("edit_map_title"))
         win.configure(background=p.bg)
@@ -1819,33 +1876,409 @@ class App:
         x = self.root.winfo_rootx() + max((self.root.winfo_width() - w) // 2, 0)
         y = self.root.winfo_rooty() + max((self.root.winfo_height() - h) // 2, 0)
         win.geometry(f"{w}x{h}+{x}+{y}")
-        win.minsize(px(500), px(400))
-        view = mapview.MapView(win, p)
-        names: dict[int, tuple[str, int]] = {}
-        colors: dict[int, str] = {}
-        for pt in points:
-            colors[pt["coll_index"]] = pt["color"]
-            pt["lines"] = [pt["name"] or pt["type"], f"{browser_labels['type']}: {pt['type']}"]
-            if pt["desc"]:
-                pt["lines"].append(f"{browser_labels['desc']}: {pt['desc']}")
-            pt["lines"] += [f"{browser_labels['coll']}: {pt['coll']}",
-                            f"{browser_labels['coords']}: {pt['lat']}, {pt['lon']}"]
-            name, count = names.get(pt["coll_index"], (pt["coll"], 0))
-            names[pt["coll_index"]] = (name, count + 1)
-        legend = [(colors[k], f"{n} ({c})") for k, (n, c) in sorted(names.items())]
+        win.minsize(px(760), px(460))
+        dark = p.name == "dark"
+
+        def titlebar() -> None:
+            if win.winfo_exists():
+                theme.set_titlebar(win, dark)
+
+        titlebar()
+        browser_labels = {"type": t("edit_col_type"), "desc": t("edit_col_desc"), "coll": t("edit_col_coll"),
+                          "coords": t("edit_col_coords")}
         footer = tk.Frame(win, background=p.bg)
         footer.pack(side="bottom", fill="x")
+        bar = tk.Frame(win, background=p.bg)
+        bar.pack(side="top", fill="x", padx=px(16), pady=(px(10), px(6)))
+        view = mapview.MapView(win, p)
         view.pack(side="top", fill="both", expand=True)
+
+        shown: list = []  # elementy odpowiadające kolejnym punktom na mapie
+        info = tk.StringVar()
+        state: dict = {"points": [], "skipped": 0, "src": None, "results": []}
+
+        def base_info() -> str:
+            return t("edit_map_count", n=len(state["points"])) + (
+                " " + t("edit_map_skipped", n=state["skipped"]) if state["skipped"] else "")
+
+        def update_info() -> None:
+            if view.pick_mode:
+                info.set(t("map_pick_hint"))
+            else:
+                info.set(base_info())
+
+        def rebuild(refit: bool) -> None:
+            labels = doc.collection_labels()
+            points, skipped = [], 0
+            shown.clear()
+            for el in els:
+                geo = el.get("point_geo", "").split()
+                try:
+                    lon, lat = float(geo[0]), float(geo[1])
+                except (IndexError, ValueError):
+                    skipped += 1
+                    continue
+                ci = doc.collection_index(el)
+                pt = {"lat": lat, "lon": lon, "name": doc.name_of(el), "desc": doc.description_of(el),
+                      "type": self._type_label(doc.type_of(el)), "coll": labels[ci], "coll_index": ci,
+                      "color": doc.collection_color(ci), "type_id": doc.type_of(el)}
+                pt["lines"] = [pt["name"] or pt["type"], f"{browser_labels['type']}: {pt['type']}"]
+                if pt["desc"]:
+                    pt["lines"].append(f"{browser_labels['desc']}: {pt['desc']}")
+                pt["lines"] += [f"{browser_labels['coll']}: {pt['coll']}",
+                                f"{browser_labels['coords']}: {pt['lat']}, {pt['lon']}"]
+                points.append(pt)
+                shown.append(el)
+            names: dict[int, tuple[str, int]] = {}
+            colors: dict[int, str] = {}
+            for pt in points:
+                colors[pt["coll_index"]] = pt["color"]
+                name, count = names.get(pt["coll_index"], (pt["coll"], 0))
+                names[pt["coll_index"]] = (name, count + 1)
+            state["points"], state["skipped"] = points, skipped
+            view.set_points(points, [(colors[k], f"{n} ({c})", k) for k, (n, c) in sorted(names.items())], refit)
+            update_info()
+
+        # ---- zapytania sieciowe w tle ----
+        def run_async(fn: Callable[[], Any], done: Callable[[Any, Optional[Exception]], None]) -> None:
+            q: queue.Queue = queue.Queue()
+
+            def work() -> None:
+                try:
+                    q.put((fn(), None))
+                except Exception as ex:  # noqa: BLE001
+                    q.put((None, ex))
+
+            def poll() -> None:
+                if not win.winfo_exists():
+                    return
+                try:
+                    val, err = q.get_nowait()
+                except queue.Empty:
+                    win.after(80, poll)
+                    return
+                done(val, err)
+
+            threading.Thread(target=work, daemon=True).start()
+            win.after(80, poll)
+
+        def go_place(r: dict) -> None:
+            view.set_temp(r["lat"], r["lon"], center=True)
+            update_info()
+
+        def go_favorite(el) -> None:
+            if el not in els:
+                els.append(el)
+                rebuild(False)
+            if el in shown:
+                view.select_point(shown.index(el))
+
+        # ---- wspólna wyszukiwarka: punkty ulubione i adresy; wyniki pod polem, jak w Ustawieniach Windows 11 ----
+        q_var = tk.StringVar()
+        s_box = FSearch(bar, p, q_var, width=380, bg=p.bg, placeholder=t("map_search_hint"))
+        s_box.pack(side="left")
+        dd = tk.Frame(win, background=p.flyout, highlightthickness=1, highlightbackground=p.flyout_border)
+        dd_cv = tk.Canvas(dd, background=p.flyout, highlightthickness=0, borderwidth=0, width=1, height=1,
+                          yscrollincrement=px(30))
+        dd_vs = FScrollbar(dd, p, "vertical", dd_cv.yview, bg=p.flyout)
+        dd_cv.configure(yscrollcommand=dd_vs.set)
+        dd_cv.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(dd_cv, background=p.flyout)
+        inner_win = dd_cv.create_window(0, 0, anchor="nw", window=inner)
+        dd_cv.bind("<Configure>", lambda e: dd_cv.itemconfigure(inner_win, width=e.width))
+        ds: dict = {"rows": [], "sel": -1, "token": 0, "job": None, "addr": None, "status": "idle"}
+
+        def dd_hide() -> None:
+            dd.place_forget()
+
+        def dd_select(i: int) -> None:
+            ds["sel"] = i
+            for k, r in enumerate(ds["rows"]):
+                col = p.ctrl_hover if k == i else p.flyout
+                r["frame"].configure(background=col)
+                for w_ in r["widgets"]:
+                    w_.configure(background=col)
+                r["bar"].configure(background=p.accent if k == i else col)
+
+        def dd_see(i: int) -> None:
+            """Przewija listę tak, aby zaznaczony wiersz był widoczny (nawigacja klawiaturą)."""
+            fr = ds["rows"][i]["frame"]
+            top, hgt = fr.winfo_y(), fr.winfo_height()
+            total = max(inner.winfo_reqheight(), 1)
+            view_h = dd_cv.winfo_height()
+            vt = dd_cv.canvasy(0)
+            if top < vt:
+                dd_cv.yview_moveto(top / total)
+            elif top + hgt > vt + view_h:
+                dd_cv.yview_moveto((top + hgt - view_h) / total)
+
+        def dd_activate(i: int) -> None:
+            action = ds["rows"][i]["action"]
+            dd_hide()
+            action()
+
+        def dd_wheel(e) -> str:
+            if inner.winfo_reqheight() > dd_cv.winfo_height():
+                dd_cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            return "break"
+
+        def bind_wheel(w_) -> None:
+            w_.bind("<MouseWheel>", dd_wheel)
+            for c in w_.winfo_children():
+                bind_wheel(c)
+
+        def dd_head(text: str) -> None:
+            tk.Label(inner, text=text, background=p.flyout, foreground=p.muted, font=theme.F["small"],
+                     anchor="w").pack(fill="x", padx=px(14), pady=(px(8), px(2)))
+
+        def dd_row(text: str, action: Callable[[], None], glyph: str, color: Optional[str] = None,
+                   button: Optional[Callable[[], None]] = None) -> None:
+            fr = tk.Frame(inner, background=p.flyout, cursor="hand2")
+            fr.pack(fill="x", padx=px(4), pady=1)
+            mark = tk.Frame(fr, background=p.flyout, width=px(3))
+            mark.pack(side="left", fill="y", pady=px(7))
+            icon = tk.Label(fr, text=glyph, foreground=color or p.muted, background=p.flyout, font=theme.F["base"],
+                            width=2)
+            icon.pack(side="left", padx=(px(8), px(4)), pady=(px(8), 0), anchor="n")
+            body = tk.Frame(fr, background=p.flyout)
+            body.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+            lab = tk.Label(body, text=text, background=p.flyout, foreground=p.fg, font=theme.F["base"], anchor="w",
+                           justify="left", wraplength=max(int(s_box.cget("width")) - px(110), px(120)))
+            lab.pack(fill="x", pady=(px(8), 0 if button else px(8)))
+            extra: list = []
+            if button is not None:
+                # przycisk „Dodaj punkt” pod podpowiedzią
+                def press(_e) -> str:
+                    dd_hide()
+                    button()
+                    return "break"
+
+                add = FButton(body, p, t("map_add_btn"), lambda: press(None), accent=True, bg=p.flyout)
+                add._font = theme.F["small"]  # mniejszy przycisk, żeby nie dominował nad podpowiedzią
+                add.configure(height=px(26), width=add._font.measure(t("map_add_btn")) + px(26))
+                add._paint()
+                add.pack(anchor="w", pady=(px(5), px(8)))
+                extra.append(add)
+            idx = len(ds["rows"])
+            ds["rows"].append({"frame": fr, "bar": mark, "widgets": [icon, body, lab] + extra, "action": action})
+            for w_ in (fr, icon, body, lab):
+                w_.bind("<Enter>", lambda e, i=idx: dd_select(i))
+                w_.bind("<ButtonRelease-1>", lambda e, i=idx: dd_activate(i))
+
+        def dd_note(text: str) -> None:
+            tk.Label(inner, text=text, background=p.flyout, foreground=p.muted, font=theme.F["base"], anchor="w",
+                     justify="left", wraplength=max(int(s_box.cget("width")) - px(60), px(120))).pack(
+                fill="x", padx=px(14), pady=(px(2), px(8)))
+
+        def fav_matches(q: str) -> list:
+            labels = doc.collection_labels()
+            out = []
+            for el in doc.rows:
+                if len(el.get("point_geo", "").split()) != 2:
+                    continue
+                ci = doc.collection_index(el)
+                hay = " ".join((doc.name_of(el), doc.description_of(el), doc.address_of(el),
+                                labels[ci])).casefold()
+                if q in hay:
+                    out.append((el, doc.name_of(el) or self._type_label(doc.type_of(el)), labels[ci],
+                                doc.collection_color(ci)))
+                    if len(out) >= 30:
+                        break
+            return out
+
+        def dd_render() -> None:
+            q = q_var.get().strip()
+            for ch in inner.winfo_children():
+                ch.destroy()
+            ds["rows"], ds["sel"] = [], -1
+            favs = fav_matches(q.casefold()) if q else []
+            if not q or (not favs and ds["status"] == "idle"):
+                dd_hide()
+                return
+            if favs:
+                dd_head(t("map_sec_fav"))
+                for el, title, coll, color in favs:
+                    dd_row(f"{title}  —  {coll}", lambda el=el: go_favorite(el), "●", color)
+            if ds["status"] != "idle":
+                dd_head(t("map_sec_addr"))
+                if ds["status"] == "busy":
+                    dd_note(t("map_searching"))
+                elif ds["status"] == "err":
+                    dd_note(t("map_search_offline"))
+                elif not ds["addr"]:
+                    dd_note(t("map_search_none"))
+                else:
+                    for r in ds["addr"]:
+                        dd_row(r["name"], lambda r=r: go_place(r), "⌖",
+                               button=lambda r=r: (go_place(r), add_at(r["lat"], r["lon"], r.get("short") or r["name"])))
+            dd.place(in_=s_box, relx=0, rely=1.0, y=px(4), relwidth=1.0)
+            inner.update_idletasks()
+            need = max(inner.winfo_reqheight(), 1)
+            avail = win.winfo_height() - (bar.winfo_y() + bar.winfo_height()) - footer.winfo_reqheight() - px(30)
+            cap = max(px(140), min(avail, px(460)))
+            dd_cv.configure(height=min(need, cap), scrollregion=(0, 0, 1, need))
+            dd_cv.yview_moveto(0)
+            if need > cap:  # dużo wyników: pasek przewijania
+                dd_vs.pack(side="right", fill="y")
+            else:
+                dd_vs.pack_forget()
+            bind_wheel(inner)
+            bind_wheel(dd_cv)
+            dd.lift()
+            if ds["rows"]:
+                dd_select(0)
+
+        def run_addr() -> None:
+            if ds["job"] is not None:
+                win.after_cancel(ds["job"])
+                ds["job"] = None
+            q = q_var.get().strip()
+            if len(q) < 2:
+                return
+            token = ds["token"]
+            ds["status"] = "busy"
+            dd_render()
+
+            def done(val, err) -> None:
+                if token != ds["token"]:
+                    return  # w międzyczasie zmieniono tekst
+                ds["status"], ds["addr"] = ("err" if err is not None else "done"), val or []
+                dd_render()
+
+            run_async(lambda: geocode.search(q, 8), done)
+
+        def q_changed(*_a) -> None:
+            if ds["job"] is not None:
+                win.after_cancel(ds["job"])
+                ds["job"] = None
+            ds["token"] += 1  # unieważnia odpowiedzi na poprzedni tekst
+            ds["addr"], ds["status"] = None, "idle"
+            dd_render()
+            if len(q_var.get().strip()) >= 3:  # adresy: po chwili od ostatniego znaku (limit zapytań Nominatim)
+                ds["job"] = win.after(700, run_addr)
+
+        def on_enter(_e) -> str:
+            shown_now = dd.winfo_ismapped()
+            if ds["job"] is not None or (ds["status"] == "idle" and len(q_var.get().strip()) >= 2 and not shown_now):
+                run_addr()
+            elif not shown_now:
+                dd_render()  # Enter przy ukrytej liście pokazuje ją ponownie
+            elif ds["sel"] >= 0:
+                dd_activate(ds["sel"])
+            return "break"
+
+        def on_move(delta: int) -> str:
+            if ds["rows"]:
+                i = (ds["sel"] + delta) % len(ds["rows"])
+                dd_select(i)
+                dd_see(i)
+            return "break"
+
+        def on_escape(_e) -> Optional[str]:
+            if dd.winfo_ismapped():
+                dd_hide()
+                return "break"
+            return None
+
+        def reshow(_e=None) -> None:
+            """Kliknięcie pola (także już aktywnego) przywraca ukrytą listę podpowiedzi."""
+            if not dd.winfo_ismapped():
+                win.after_idle(dd_render)
+
+        q_var.trace_add("write", q_changed)
+        s_box.entry.bind("<Return>", on_enter)
+        s_box.entry.bind("<Down>", lambda e: on_move(1))
+        s_box.entry.bind("<Up>", lambda e: on_move(-1))
+        s_box.entry.bind("<Escape>", on_escape)
+        s_box.entry.bind("<FocusIn>", lambda e: dd_render(), add="+")
+        s_box.entry.bind("<Button-1>", reshow, add="+")
+        s_box.bind("<Button-1>", reshow, add="+")
+        view.bind("<ButtonPress-1>", lambda e: dd_hide(), add="+")
+
+        # ---- dodawanie punktu ----
+        btn_add: list = [None]
+
+        def set_pick(on: bool) -> None:
+            view.set_pick_mode(on)
+            btn_add[0].set_text(t("map_add_cancel") if on else t("map_add_btn"))
+            update_info()
+
+        def add_at(lat: float, lon: float, address: str = "") -> None:
+            """Formularz nowego punktu otwiera się od razu. Adres wyniku wyszukiwania jest znany; dla miejsca z mapy
+            jest dociągany w tle (geokodowanie odwrotne) i trafia do punktu, gdy tylko nadejdzie."""
+            view.set_temp(lat, lon)
+            set_pick(False)
+
+            def lookup(setter) -> None:
+                def done(found, _err) -> None:
+                    if setter(found) and win.winfo_exists():
+                        rebuild(False)  # adres dotarł już po dodaniu punktu: odśwież opis w dymku
+
+                run_async(lambda: geocode.reverse(lat, lon), done)
+
+            el = self._edit_add_dialog(coords=f"{lat:.6f}, {lon:.6f}", address=address, lookup=lookup)
+            view.temp = None  # znacznik miejsca znika po zamknięciu formularza (także po anulowaniu)
+            if el is None:
+                view.redraw()
+                return
+            els.append(el)
+            rebuild(False)
+            if el in shown:
+                view.select_point(shown.index(el))
+
+        def on_add() -> None:
+            set_pick(not view.pick_mode)
+
+        view.on_pick = add_at
+        view.legend_title = t("map_legend_title")
         row = tk.Frame(footer, background=p.bg)
         row.pack(fill="x", padx=px(16), pady=px(10))
-        info = t("edit_map_count", n=len(points)) + (" " + t("edit_map_skipped", n=skipped) if skipped else "")
-        ttk.Label(row, text=info, style="Muted.TLabel").pack(side="left")
+        # przyciski są pakowane przed podpowiedzią, więc przy wąskim oknie to tekst jest przycinany, a nie przyciski
         self._btn(row, t("btn_close"), win.destroy, bg=p.bg, minwidth=100).pack(side="right")
-        self._btn(row, t("btn_map_browser"), lambda: self._map_in_browser(points, browser_labels),
-                  bg=p.bg).pack(side="right", padx=(0, px(8)))
+        btn_full: list = [None]
+        icons = bool(theme.ICON_FAMILY)
+
+        def toggle_full(_e=None) -> None:
+            on = not bool(win.attributes("-fullscreen"))
+            win.attributes("-alpha", 0.0)  # na czas przebudowy ramki okno jest niewidoczne (bez błysku jasnego paska)
+            win.attributes("-fullscreen", on)
+            win.update_idletasks()
+            theme.set_titlebar(win, dark, refresh=True)
+
+            def settle(n: int = 0) -> None:
+                if not win.winfo_exists():
+                    return
+                theme.set_titlebar(win, dark, refresh=True)
+                win.update_idletasks()
+                if n < 3:
+                    win.after(70, lambda: settle(n + 1))  # Windows potrafi cofnąć motyw ramki kilka razy po zmianie stylu
+                else:
+                    win.after(60, lambda: win.winfo_exists() and win.attributes("-alpha", 1.0))
+
+            win.after(100, settle)
+            btn_full[0].set_text(("\ue73f" if icons else "❐") if on else ("\ue740" if icons else "⛶"))
+            btn_full[0]._tip = t("map_full_exit") if on else t("map_full")
+
+        btn_full[0] = FIconButton(bar, p, "\ue740", "⛶", toggle_full, bg=p.bg, tip=t("map_full"))
+        btn_full[0].pack(side="right")
+        btn_add[0] = self._btn(row, t("map_add_btn"), on_add, accent=True, bg=p.bg)
+        btn_add[0].pack(side="right", padx=(0, px(8)))
+        ttk.Label(row, textvariable=info, style="Muted.TLabel").pack(side="left")
         win.update_idletasks()
-        view.set_points(points, legend)
-        win.bind("<Escape>", lambda e: win.destroy())
+        rebuild(True)
+        win.deiconify()
+        titlebar()
+        win.update_idletasks()
+        rebuild(True)  # rozmiary płótna są znane dopiero po pokazaniu okna
+
+        def on_escape(_e) -> None:
+            if win.attributes("-fullscreen"):
+                toggle_full()
+            else:
+                win.destroy()
+
+        win.bind("<Escape>", on_escape)
+        win.bind("<F11>", toggle_full)
 
     def _map_in_browser(self, points: list[dict], labels: dict) -> None:
         try:
@@ -1930,16 +2363,20 @@ class App:
         return result[0]
 
     # ---- import (menu) i dodawanie punktu ------------------------------
-    def _edit_add_dialog(self) -> None:
+    def _edit_add_dialog(self, coords: str = "", address: str = "", lookup: Optional[Callable] = None) -> Optional[ET.Element]:
+        """Okno nowego punktu; ``coords`` i ``address`` (np. z mapy) wstępnie wypełniają dane.
+        Zwraca dodany punkt albo None po anulowaniu.
+        ``lookup(setter)`` – opcjonalne dociąganie adresu w tle: wywołuje ``setter(adres)``, gdy adres jest znany
+        (okno otwiera się od razu; ``setter`` zwraca True, gdy adres trafił do już dodanego punktu)."""
         t, p, doc = self.t, self.pal, self.fav_doc
         self._edit_close_editor(commit=True)
         if doc is None:
-            return
+            return None
         dlg, body, footer = dialogs.make_shell(self, t("edit_add_title"), width=560)
         pad = tk.Frame(body, background=p.card)
         pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
         pad.columnconfigure(1, weight=1)
-        nv, dv, cv = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        nv, dv, cv = tk.StringVar(), tk.StringVar(), tk.StringVar(value=coords)
         types = doc.known_types()
         err = tk.StringVar()
         state = {"coll": next((i for i in range(len(doc.collection_labels())) if doc.is_protected(i)), 0)}
@@ -1972,6 +2409,8 @@ class App:
         label(3, "edit_col_type")
         type_sel = FSelect(pad, p, [self._type_label(x) for x in types], types.index(favedit.TYPE_OTHER),
                            on_change=type_changed, bg=p.card, width=340)
+        type_sel.type_ids = list(types)
+        type_sel._paint()
         type_sel.grid(row=3, column=1, sticky="w", pady=px(6))
         label(4, "edit_col_coll")
 
@@ -2015,6 +2454,16 @@ class App:
         ttk.Label(pad, text=t("edit_add_hint"), style="CardMuted.TLabel", wraplength=px(440),
                   justify="left").grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
         result: list = [None]
+        addr = {"v": address}
+
+        def set_address(found: Optional[str]) -> bool:
+            if not found or addr["v"]:
+                return False
+            addr["v"] = found
+            if result[0] is None:
+                return False  # formularz nadal otwarty: adres zostanie zapisany razem z punktem
+            doc.set_address(result[0], found)  # punkt już dodany: adres dociągnięty po zamknięciu formularza
+            return True
 
         def ok() -> None:
             name, coords = nv.get().strip(), cv.get().strip()
@@ -2035,6 +2484,8 @@ class App:
                                   other=self._type_label(favedit.TYPE_OTHER)), kind="warning"):
                     return
             result[0] = doc.add_point(name, coords, dv.get().strip(), type_id, state["coll"])
+            if addr["v"]:
+                doc.set_address(result[0], addr["v"])
             dlg.destroy()
 
         frow = tk.Frame(footer, background=p.bg)
@@ -2042,6 +2493,8 @@ class App:
         self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
         self._btn(frow, t("edit_add_btn"), ok, accent=True, bg=p.bg, minwidth=110).pack(side="right")
         dlg.bind("<Escape>", lambda e: dlg.destroy())
+        if lookup is not None and not address:
+            lookup(set_address)
         dialogs.show(self, dlg)
         self._edit_populate()  # także po anulowaniu: w oknie mogły powstać lub zniknąć kolekcje
         el = result[0]
@@ -2049,6 +2502,7 @@ class App:
             iid = str(doc.rows.index(el))
             self.edit_tree.selection_set(iid)
             self.edit_tree.see(iid)
+        return el
 
     # ---- działania na zaznaczonych punktach ----------------------------
     def _edit_delete_selected(self) -> None:
@@ -2199,25 +2653,6 @@ class App:
                            lambda text: self._edit_deliver(text, t("edit_src_backup", name=arch.name), merge))
 
     # ---- zapis ---------------------------------------------------------
-    def _edit_save_file(self) -> None:
-        t, doc = self.t, self.fav_doc
-        self._edit_close_editor(commit=True)
-        if doc is None:
-            return
-        path = filedialog.asksaveasfilename(
-            initialfile="default.fav.xml", defaultextension=".xml",
-            filetypes=[(t("fav_xml_filetype"), "*.fav.xml"), ("*", "*.*")],
-        )
-        if not path:
-            return
-        try:
-            doc.save(Path(path))
-        except OSError as e:
-            self.error(str(e))
-            return
-        self._edit_update_status()
-        self.info(t("edit_saved", path=os.path.normpath(path)))
-
     def _edit_send(self) -> None:
         t, doc = self.t, self.fav_doc
         self._edit_close_editor(commit=True)

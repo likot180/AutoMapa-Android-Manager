@@ -120,6 +120,7 @@ def _make_fonts(root) -> None:
             ICON_FAMILY = icon
             break
     F["icon"] = font(ICON_FAMILY or base_family, 14)
+    F["chev"] = font(ICON_FAMILY or base_family, 8)  # małe strzałki rozwijania
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
         tkfont.nametofont(name).configure(family=base_family, size=11)
 
@@ -223,7 +224,7 @@ def apply(root, mode: str) -> Palette:
     return p
 
 
-def set_titlebar(root, dark: bool) -> None:
+def set_titlebar(root, dark: bool, refresh: bool = False) -> None:
     """Ciemny pasek tytułu w Windows 10/11."""
     if not sys.platform.startswith("win"):
         return
@@ -236,6 +237,8 @@ def set_titlebar(root, dark: bool) -> None:
         for attr in (20, 19):
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), 4) == 0:
                 break
+        if refresh:  # wymusza przerysowanie ramki okna (SWP_NOMOVE|NOSIZE|NOZORDER|NOACTIVATE|FRAMECHANGED)
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
     except Exception:
         pass
 

@@ -44,8 +44,10 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
   `PL.all.c` = Polska, several `XX.all.c` = Europe), finally by the ZIP file name. Missing folders are created and existing map files are deleted and replaced. Official maps: https://www.automapa.pl/nawigacja/pobierz
   (On Android `/sdcard` is the internal shared storage, not a memory card.)
 - **Favorite points → Edit** – load `default.fav.xml` from the device, a file or a backup (and merge more files), edit points
-  in a table (name, description, coordinates, type, collection), add points, sort, select with checkboxes, delete or move groups of points, delete collections, choose collection colors, import from CSV/GPX/KML with field mapping, export to CSV/GPX/KML, save to a file, show points on a built-in OpenStreetMap map (or in the browser with Leaflet),
-  send to the device (the previous device file is backed up first) or export to CSV.
+  in a table (name, description, coordinates, type, collection), add points, sort, select with checkboxes, delete or move groups of points, delete collections, choose collection colors, import from CSV/GPX/KML with field mapping, export to CSV/GPX/KML, show points on a built-in OpenStreetMap map (or in the browser with Leaflet),
+  send to the device (the previous device file is backed up first). The type of each point is shown as an icon in the table, in type lists and on the map.
+  The **Map** window ("Favorite points on the map") has a combined search (addresses via OpenStreetMap Nominatim and your favorites), adding a point
+  at a found address or at a spot picked on the map (with reverse geocoding), a legend with collection filter (show/hide a collection), a button that centers the view on the visible points, a point popup, full-screen mode (F11 or the button) and a theme-matched title bar.
 - **Favorite points → Convert** – converts a favorites file in the old `.fav` format (usually `default.fav`) to `.fav.xml`
   (always `default.fav.xml`); the result is saved next to the source file by default.
 - **Settings** – language (system/Polish/English), theme (system/light/dark), archive format, operation log

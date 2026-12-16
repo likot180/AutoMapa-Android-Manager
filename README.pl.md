@@ -39,7 +39,9 @@ Na telefonie włącz debugowanie USB (Opcje programisty) i zaakceptuj komunikat 
 - **Ustawienia** – język (systemowy/polski/angielski), motyw (systemowy/jasny/ciemny), format archiwum, dziennik operacji włączony/wyłączony (domyślnie wyłączony; po włączeniu jest domyślnie ukryty i można go pokazać w pasku postępu). Konfiguracja: `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).
 - **Punkty ulubione → Edytuj** – wczytanie `default.fav.xml` z urządzenia, pliku lub kopii zapasowej (i scalanie kolejnych plików),
   edycja punktów w tabeli (nazwa, opis, współrzędne, typ, kolekcja), dodawanie punktów, sortowanie, zaznaczanie polami wyboru, usuwanie i przenoszenie grup punktów, usuwanie kolekcji, kolory kolekcji, import z CSV/GPX/KML z dopasowaniem pól, eksport do CSV/GPX/KML, pokazanie punktów na wbudowanej mapie OpenStreetMap (lub w przeglądarce z Leaflet),
-  zapis do pliku, wysłanie na urządzenie (poprzedni plik z urządzenia jest wcześniej zachowywany w kopii) lub eksport do CSV.
+  wysłanie na urządzenie (poprzedni plik z urządzenia jest wcześniej zachowywany w kopii). Typ punktu jest pokazany jako ikona w tabeli, na listach typów i na mapie.
+  Okno **Mapa** („Punkty ulubione na mapie”) ma wspólną wyszukiwarkę (adresy przez OpenStreetMap Nominatim i punkty ulubione), dodawanie punktu
+  w znalezionym adresie lub w miejscu wskazanym na mapie (z odwrotnym geokodowaniem), legendę z filtrem kolekcji (pokaż/ukryj kolekcję), przycisk centrowania na widocznych punktach, dymek punktu, pełny ekran (F11 lub przycisk) i pasek tytułu zgodny z motywem.
 - **Punkty ulubione → Konwertuj** – konwersja pliku ulubionych w starym formacie `.fav` (zwykle `default.fav`) na `.fav.xml`
   (zawsze `default.fav.xml`); wynik domyślnie trafia obok pliku źródłowego.
 - **O programie** – wersje aplikacji, ADB i 7-Zip, autor, licencje (jedno okno: AGPL aplikacji, wykaz dołączonych  składników i pełne teksty ich licencji), linki do wsparcia.

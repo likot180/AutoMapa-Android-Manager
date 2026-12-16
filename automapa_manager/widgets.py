@@ -35,6 +35,17 @@ def px(value: float) -> int:
     return max(int(round(value * _scale)), 1)
 
 
+def draw_chevron(c: tk.Canvas, cx: float, cy: float, up: bool, color: str, tag: str = "") -> None:
+    """Mała strzałka rozwijania (V lub ^): glifem Segoe Fluent (wygładzona), a bez niego zaokrągloną linią."""
+    if theme.ICON_FAMILY:
+        c.create_text(cx, cy, text="" if up else "", fill=color, font=theme.F["chev"], tags=tag)
+    else:
+        d = px(4)
+        k = -d // 2 if up else d // 2
+        c.create_line(cx - d, cy - k, cx, cy + k, cx + d, cy - k, fill=color, width=max(px(1.6), 1),
+                      capstyle="round", joinstyle="round", tags=tag)
+
+
 _freeze_depth = 0
 
 
@@ -132,6 +143,7 @@ def _stroke(points, width):
 
 
 _img_cache: dict = {}
+TYPE_ICON_BG = "#6c7a89"  # tło ikon typów w listach wyboru (neutralne w jasnym i ciemnym motywie)
 
 
 def render(key, w: int, h: int, shapes: Sequence[tuple[str, Callable]], ox: float = 0, oy: float = 0, ss: int = 4):
@@ -335,6 +347,11 @@ class FButton(tk.Canvas):
         attach_focus(self, self._paint)  # Spacja i Enter są obsługiwane niżej
         self.bind("<space>", lambda e: self._invoke())
         self.bind("<Return>", lambda e: self._invoke())
+        self._paint()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self.configure(width=max(self._font.measure(text) + px(40), int(self.cget("width"))))
         self._paint()
 
     def _set(self, hover=None, down=None) -> None:
@@ -616,6 +633,8 @@ class _Flyout(tk.Toplevel):
         longest = max((theme.F['base'].measure(v) for v in owner.values), default=0)
         self.dots = list(getattr(owner, "dot_colors", None) or [])  # kolor kropki przed nazwą (None = brak)
         longest += px(22) if self.dots else 0
+        self.type_ids = list(getattr(owner, "type_ids", None) or [])  # ikony typów przed nazwami
+        longest += px(32) if self.type_ids else 0
         self.trash: dict = dict(getattr(owner, "trash", None) or {})  # indeks pozycji -> funkcja usuwająca
         self.edit: dict = dict(getattr(owner, "edit", None) or {})  # indeks pozycji -> funkcja edytująca (ołówek)
         # długie listy są przewijane (kółko myszy): widać co najwyżej 12 pozycji i mieszczących się na ekranie
@@ -734,6 +753,13 @@ class _Flyout(tk.Toplevel):
                                image=color_dot_image(p, self.dots[i], False, px(10), 0))
             if self.dots:
                 tx += px(22)
+            if i < len(self.type_ids) and self.type_ids[i] is not None:
+                from . import typeicons
+
+                c.create_image(tx, y0 + (self.item_h - px(2)) // 2, anchor="w",
+                               image=typeicons.type_dot_image(TYPE_ICON_BG, px(24), self.type_ids[i]))
+            if self.type_ids:
+                tx += px(32)
             c.create_text(tx, y0 + (self.item_h - px(2)) // 2, text=text, anchor="w",
                           fill=p.accent if strong else p.fg, font=theme.F["bold" if strong else "base"])
             for name, x0 in self._slots(i).items():
@@ -907,6 +933,7 @@ class FSelect(tk.Canvas):
         self.trash: dict = {}  # indeks pozycji -> funkcja usuwająca (ikona kosza na liście)
         self.trash_tip = ""  # podpowiedź przy ikonie kosza
         self.dot_colors: list = []  # kolory kropek przed pozycjami (kolekcje); None = bez kropki
+        self.type_ids: list = []  # identyfikatory typów punktów: ikona typu przed pozycją (None = bez ikony)
         self.edit: dict = {}  # indeks pozycji -> funkcja edytująca (ikona ołówka na liście)
         self.edit_tip = ""
         self.bind("<Enter>", lambda e: self._set_hover(True))
@@ -936,10 +963,14 @@ class FSelect(tk.Canvas):
         if dot:
             self.create_image(tx, h // 2, anchor="w", image=color_dot_image(p, dot, False, px(10), 0))
             tx += px(20)
+        tid = self.type_ids[self.index] if 0 <= self.index < len(self.type_ids) else None
+        if tid is not None:
+            from . import typeicons  # import leniwy: typeicons korzysta z tego modułu
+
+            self.create_image(tx, h // 2, anchor="w", image=typeicons.type_dot_image(TYPE_ICON_BG, px(22), tid))
+            tx += px(30)
         self.create_text(tx, h // 2, text=text, anchor="w", fill=fg, font=theme.F["base"], width=w - px(46) - (tx - px(12)))
-        cx, cy, d = w - px(18), h // 2, px(4)
-        self.create_line(cx - d, cy - d // 2, cx, cy + d // 2 + 1, cx + d, cy - d // 2, fill=fg, width=max(px(1.6), 1),
-                         capstyle="round", joinstyle="round")
+        draw_chevron(self, w - px(18), h // 2, False, fg)
         draw_focus_ring(self, w, h, px(4), p.fg)
 
     def open(self, by_key: bool = False) -> None:
@@ -1028,9 +1059,17 @@ class FSearch(FEntry):
     """Pole wyszukiwania jak w Windows 11: lupa po lewej, przycisk czyszczenia (×) wewnątrz pola po prawej."""
 
     def __init__(self, parent, pal: theme.Palette, textvariable: tk.StringVar, width: int = 280,
-                 bg: Optional[str] = None):
+                 bg: Optional[str] = None, placeholder: str = ""):
         super().__init__(parent, pal, textvariable, width=width, bg=bg)
         self._var = textvariable
+        self._hint = None
+        if placeholder:
+            # podpowiedź w pustym polu: etykieta nad polem tekstowym (okna osadzone zasłaniają zwykłe elementy płótna)
+            label = tk.Label(self, text=placeholder, background=pal.input_fill, foreground=pal.muted,
+                             font=theme.F["base"], anchor="w", cursor="xterm")
+            label.bind("<Button-1>", lambda e: self.entry.focus_set())
+            self._hint = self.create_window(px(36) + 2, px(18), anchor="w", window=label,
+                                            state="hidden" if textvariable.get() else "normal")
         icons = bool(theme.ICON_FAMILY)
         font = theme.F["icon"] if icons else theme.F["base"]
         self._lupe = self.create_text(px(18), px(18), text="" if icons else "⌕", fill=pal.muted, font=font)
@@ -1038,11 +1077,17 @@ class FSearch(FEntry):
                                    state="hidden")
         self.coords(self._win, px(36), px(18))
         self._var.trace_add("write", lambda *a: self._sync())
+        self._xhover = False
+        self._xbg = None
         self.bind("<Button-1>", self._click)
+        self.bind("<Motion>", self._x_motion, add="+")
+        self.bind("<Leave>", lambda e: self._x_set(False), add="+")
 
     def _sync(self) -> None:
         try:
             self.itemconfigure(self._x, state="normal" if self._var.get() else "hidden")
+            if self._hint is not None:
+                self.itemconfigure(self._hint, state="hidden" if self._var.get() else "normal")
         except tk.TclError:
             pass
 
@@ -1054,12 +1099,41 @@ class FSearch(FEntry):
         self.coords(self._focus_line, px(3), e.height - 1, e.width - px(3), e.height - 1)
         self.coords(self._x, e.width - px(20), e.height // 2)
         self.coords(self._lupe, px(18), e.height // 2)
+        if self._hint is not None:
+            self.coords(self._hint, px(36) + 2, e.height // 2)
+            self.itemconfigure(self._hint, width=max(e.width - px(36) - px(40), 10))
         for item in (self._lupe, self._x):
             self.tag_raise(item)
 
+    def _over_x(self, e) -> bool:
+        return bool(self._var.get()) and e.x >= self.winfo_width() - px(38)
+
+    def _x_motion(self, e) -> None:
+        self._x_set(self._over_x(e))
+
+    def _x_set(self, on: bool) -> None:
+        """Wyróżnienie przycisku × po najechaniu: zaokrąglone tło i kursor „rączka”."""
+        try:
+            if self._xbg is not None:
+                self.delete(self._xbg)
+                self._xbg = None
+            if on and self._var.get():
+                w, h, s = self.winfo_width(), self.winfo_height(), px(26)
+                x0, y0 = w - px(20) - s // 2, h // 2 - s // 2
+                draw_round(self, x0, y0, x0 + s, y0 + s, px(4), self.pal.nav_sel, tag="xbg")
+                self._xbg = "xbg"
+                self.tag_lower("xbg", self._x)
+                self.itemconfigure(self._x, fill=self.pal.fg)
+            else:
+                self.itemconfigure(self._x, fill=self.pal.muted)
+            self.configure(cursor="hand2" if on else "")
+        except tk.TclError:
+            pass
+
     def _click(self, e) -> None:
-        if self._var.get() and e.x >= self.winfo_width() - px(38):
+        if self._over_x(e):
             self._var.set("")
+            self._x_set(False)
         self.entry.focus_set()
 
 
@@ -1114,13 +1188,15 @@ class FScrollbar(tk.Canvas):
         p = self.pal
         a, b = self._thumb()
         wide = self._hover or self._drag
-        t = px(7) if wide else px(3)
+        t = px(7) if wide else px(4)
         color = p.muted if wide else p.check_border
         if self.vertical:
             x0 = (w - t) // 2
+            self.create_line(w // 2, 0, w // 2, h, fill=p.border, tags="track")  # delikatny tor: widać, że jest co przewijać
             draw_round(self, x0, a, x0 + t, b, t // 2, color, tag="thumb")
         else:
             y0 = (h - t) // 2
+            self.create_line(0, h // 2, w, h // 2, fill=p.border, tags="track")
             draw_round(self, a, y0, b, y0 + t, t // 2, color, tag="thumb")
 
     def _pos(self, e) -> int:
@@ -1320,7 +1396,7 @@ class NavItem(tk.Canvas):
         x += px(34)
         self.create_text(x, h // 2, text=self.text, fill=p.fg, font=theme.F["base"], anchor="w")
         if self.chevron:
-            self.create_text(w - px(18), h // 2, text=self.chevron, fill=p.muted, font=theme.F["icon"])
+            draw_chevron(self, w - px(20), h // 2, self.chevron == "up", p.muted)
         draw_focus_ring(self, w, h, px(5), p.fg)
 
 

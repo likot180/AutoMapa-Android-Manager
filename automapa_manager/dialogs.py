@@ -17,11 +17,12 @@ KIND_FALLBACK = {"info": "i", "warning": "!", "error": "×", "question": "?"}
 def make_shell(app, title: str, width: int = 520):
     """Okno modalne: treść na tle karty, pasek przycisków na tle okna (jak ContentDialog w Windows 11)."""
     p = app.pal
-    dlg = tk.Toplevel(app.root)
+    parent = app.dlg_parent()
+    dlg = tk.Toplevel(parent)
     dlg.withdraw()
     dlg.title(title)
     dlg.configure(background=p.bg)
-    dlg.transient(app.root)
+    dlg.transient(parent)
     dlg.resizable(False, False)
     body = tk.Frame(dlg, background=p.card)
     body.pack(fill="both", expand=True)
@@ -44,7 +45,7 @@ def _icon_path():
 def show(app, dlg: tk.Toplevel, on_close_value: Any = None) -> None:
     """Pokazuje okno wyśrodkowane nad aplikacją i czeka na jego zamknięcie."""
     dlg.update_idletasks()
-    root = app.root
+    root = app.dlg_parent()
     x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
     y = root.winfo_rooty() + max((root.winfo_height() - dlg.winfo_height()) // 3, 20)
     dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
