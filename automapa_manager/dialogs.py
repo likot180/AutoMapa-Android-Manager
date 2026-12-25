@@ -7,7 +7,7 @@ from tkinter import ttk
 from typing import Any, Callable, Optional, Sequence
 
 from . import theme
-from .widgets import FButton, FProgress, FScrollbar, px
+from .widgets import FButton, FProgress, FScrollbar, attach_text_menu, px
 
 # glify Segoe Fluent Icons / MDL2
 KIND_GLYPH = {"info": "", "warning": "", "error": "", "question": ""}
@@ -258,6 +258,7 @@ def show_text(app, title: str, text: str, close_label: str) -> None:
                   highlightbackground=p.border, highlightcolor=p.border, background=p.input_fill, foreground=p.fg,
                   font=theme.F["mono"], padx=px(10), pady=px(8), selectbackground=p.accent,
                   selectforeground=p.accent_fg)
+    attach_text_menu(txt, p)
     txt.insert("1.0", text)
     txt.configure(state="disabled")
     sb = FScrollbar(box, p, "vertical", txt.yview, bg=p.input_fill)

@@ -136,6 +136,7 @@ class App:
         self.root, self.cfg, self.adb = root, cfg, adb
         self.i18n = I18n(cfg.language)
         self.t = self.i18n.t
+        widgets.translate = lambda key: self.i18n.t(key)  # etykiety menu pól tekstowych w bieżącym języku
         widgets.init_scale(root)
 
         # --- zmienne (przeżywają przebudowę interfejsu) ---
@@ -526,6 +527,7 @@ class App:
                                       insertbackground=p.fg, font=theme.F["mono"], padx=4, pady=2,
                                       selectbackground=p.accent, selectforeground=p.accent_fg)
             self.footer_log.grid(row=0, column=0, sticky="ew")
+            widgets.attach_text_menu(self.footer_log, p)
             sb = FScrollbar(box, p, "vertical", self.footer_log.yview, bg=p.input_fill)
             sb.grid(row=0, column=1, sticky="ns")
             self.footer_log.configure(yscrollcommand=sb.set)
@@ -1161,7 +1163,7 @@ class App:
     def _edit_click(self, event):
         """Kliknięcie pola wyboru przełącza zaznaczenie wiersza; pozostałe kliknięcia działają jak zwykle."""
         tree = self.edit_tree
-        self._edit_close_editor()
+        self._edit_close_editor(commit=True)
         if tree.identify_region(event.x, event.y) in ("cell", "tree") and tree.identify_column(event.x) == "#0":
             iid = tree.identify_row(event.y)
             if iid:
@@ -1405,6 +1407,13 @@ class App:
         if not ed or (only is not None and ed[0] is not only):
             return
         self._edit_editor = None
+        click = getattr(self, "_edit_outside", None)
+        if click is not None:  # koniec edycji: zdejmij obsługę kliknięcia poza polem
+            self._edit_outside = None
+            try:
+                click[0].unbind("<ButtonPress-1>", click[1])
+            except tk.TclError:
+                pass
         widget, kind, iid, idx = ed
         value = widget.get() if kind == "entry" else None
         try:
@@ -1412,6 +1421,9 @@ class App:
         except tk.TclError:
             pass
         if commit and kind == "entry":
+            if idx == 0 and not value.strip():
+                self.warn(self.t("edit_add_need_name"))  # nazwa punktu nie może być pusta: zostaje poprzednia
+                return
             self._edit_commit_text(iid, idx, value)
 
     def _edit_cell(self, event) -> None:
@@ -1446,13 +1458,35 @@ class App:
                           highlightcolor=p.accent)
             ed.insert(0, current)
             ed.select_range(0, "end")
+            widgets.attach_text_menu(ed, p)
+            widgets.attach_clear_button(ed, p)
             eh = max(h, ed.winfo_reqheight())
             ed.place(x=x, y=y - (eh - h) // 2, width=w, height=eh)
             ed.focus_set()
             self._edit_editor = (ed, "entry", iid, idx)
+            # kliknięcie gdziekolwiek poza polem (także w puste miejsce, które nie zabiera fokusu) zatwierdza zmianę
+            top, born = ed.winfo_toplevel(), time.monotonic()
+
+            def outside_click(e, ed=ed) -> None:
+                if time.monotonic() - born < 0.3 or getattr(ed, "_menu_active", False):
+                    return
+                w = e.widget
+                try:
+                    if w.winfo_toplevel() is not top:
+                        return  # menu lub okno dialogowe
+                    while w is not None:
+                        if w is ed:
+                            return
+                        w = w.master
+                except (tk.TclError, AttributeError):
+                    return
+                self._edit_close_editor(commit=True, only=ed)
+
+            self._edit_outside = (top, top.bind("<ButtonPress-1>", outside_click, add="+"))
             ed.bind("<Return>", lambda e: self._edit_close_editor(commit=True))
             ed.bind("<Escape>", lambda e: self._edit_close_editor())
-            ed.bind("<FocusOut>", lambda e: self._edit_close_editor(commit=True))
+            ed.bind("<FocusOut>", lambda e: None if getattr(ed, "_menu_active", False)
+                    else self._edit_close_editor(commit=True))
             return
         if idx == 3:
             types = doc.known_types()
@@ -1902,7 +1936,9 @@ class App:
                 " " + t("edit_map_skipped", n=state["skipped"]) if state["skipped"] else "")
 
         def update_info() -> None:
-            if view.pick_mode:
+            if view.moving:
+                info.set(t("map_move_hint"))
+            elif view.pick_mode:
                 info.set(t("map_pick_hint"))
             else:
                 info.set(base_info())
@@ -2230,6 +2266,130 @@ class App:
             set_pick(not view.pick_mode)
 
         view.on_pick = add_at
+        moves: list = []  # stos przesunięć (element, poprzednie współrzędne) dla Ctrl+Z
+
+        def moved(i: int, lat: float, lon: float) -> None:
+            """Zaznaczony znacznik przeciągnięty w nowe miejsce: zapisuje współrzędne w punkcie."""
+            el = shown[i]
+            old = doc.coords_of(el)
+            try:
+                doc.set_coords(el, f"{lat:.6f}, {lon:.6f}")
+            except ValueError:
+                return
+            moves.append((el, old))
+            rebuild(False)
+            view._selected = i
+            view.redraw()
+            self._edit_populate()
+            info.set(t("map_moved", name=doc.name_of(el) or t("edit_point_unnamed", id=el.get("id", ""))))
+
+        def undo_move(_e=None) -> None:
+            if not moves or view._mdrag is not None:
+                return
+            el, old = moves.pop()
+            if el not in els:
+                return
+            doc.set_coords(el, old)
+            rebuild(False)
+            if el in shown:
+                view._selected = shown.index(el)
+                view.redraw()
+            self._edit_populate()
+            info.set(t("map_move_undone", name=doc.name_of(el) or t("edit_point_unnamed", id=el.get("id", ""))))
+
+        view.on_move = moved
+
+        # ---- menu kontekstowe (prawy przycisk) ----
+        menu_anchor: list = [None]
+        menu_closed = [False]  # właśnie zamknięto poprzednie menu: nowe otwiera się chwilę później
+
+        def close_menu() -> None:
+            a, menu_anchor[0] = menu_anchor[0], None
+            if a is not None:
+                try:
+                    fly = getattr(a, "_flyout", None)
+                    if fly is not None:
+                        fly.close()
+                        menu_closed[0] = True
+                    a.destroy()
+                except tk.TclError:
+                    pass
+
+        def show_menu(x: int, y: int, items: list) -> None:
+            close_menu()
+
+            def open_it() -> None:
+                if not win.winfo_exists():
+                    return
+                anchor = tk.Frame(view, width=1, height=1, background=p.bg)
+                menu_anchor[0] = anchor
+                anchor.place(x=x, y=y)
+                anchor.pal = p  # open_menu traktuje kotwicę jak listę wyboru
+                win.update_idletasks()
+                widgets.open_menu(anchor, [label for label, _ in items], lambda i: win.after(20, items[i][1]))
+                anchor.on_close = anchor.destroy
+
+            if menu_closed[0]:  # zamknięcie okna poprzedniego menu wywołuje zdarzenia, które zamknęłyby też nowe
+                menu_closed[0] = False
+                win.after(120, open_it)
+            else:
+                open_it()
+
+        def name_of_pt(el) -> str:
+            return doc.name_of(el) or doc.description_of(el) or t("edit_point_unnamed", id=el.get("id", ""))
+
+        def copy_coords(lat: float, lon: float) -> None:
+            text = f"{lat:.6f}, {lon:.6f}"
+            win.clipboard_clear()
+            win.clipboard_append(text)
+            info.set(t("map_coords_copied", coords=text))
+
+        def edit_point(i: int) -> None:
+            el = shown[i]
+            if self._edit_add_dialog(edit_el=el) is None:
+                return
+            rebuild(False)
+            if el in shown:
+                view._selected = shown.index(el)
+                view.redraw()
+
+        def delete_point(i: int) -> None:
+            el = shown[i]
+            name = name_of_pt(el)
+            if not self.ask(t("map_delete_confirm", name=name), kind="warning"):
+                return
+            doc.delete([el])
+            if el in els:
+                els.remove(el)
+            moves[:] = [m for m in moves if m[0] is not el]
+            rebuild(False)
+            self._edit_populate()
+            info.set(t("map_deleted", name=name))
+
+        def start_move(i: int) -> None:
+            view.start_move(i)
+            info.set(t("map_move_hint"))
+
+        def context(i, lat: float, lon: float, x: int, y: int) -> None:
+            if i is None:
+                show_menu(x, y, [(t("map_ctx_add_here"), lambda: add_at(lat, lon)),
+                                 (t("map_ctx_copy"), lambda: copy_coords(lat, lon))])
+                return
+            pt = state["points"][i]
+            show_menu(x, y, [(t("map_ctx_edit"), lambda: edit_point(i)),
+                             (t("map_ctx_move"), lambda: start_move(i)),
+                             (t("map_ctx_delete"), lambda: delete_point(i)),
+                             (t("map_ctx_add"), lambda: add_at(lat, lon)),
+                             (t("map_ctx_copy"), lambda: copy_coords(pt["lat"], pt["lon"]))])
+
+        view.on_context = context
+        view.group_on = self.cfg.map_group != "off"
+        view.tips = {"in": t("map_tip_in"), "out": t("map_tip_out"), "fit": t("map_tip_fit"),
+                     "collapse": t("map_tip_collapse"), "expand": t("map_tip_expand"),
+                     "hide": t("map_tip_hide"), "show": t("map_tip_show")}
+        self._map_view = view
+        view.on_context_close = close_menu
+        win.bind("<Control-z>", undo_move)
         view.legend_title = t("map_legend_title")
         row = tk.Frame(footer, background=p.bg)
         row.pack(fill="x", padx=px(16), pady=px(10))
@@ -2272,6 +2432,8 @@ class App:
         rebuild(True)  # rozmiary płótna są znane dopiero po pokazaniu okna
 
         def on_escape(_e) -> None:
+            if view.cancel_drag():
+                return
             if win.attributes("-fullscreen"):
                 toggle_full()
             else:
@@ -2363,7 +2525,8 @@ class App:
         return result[0]
 
     # ---- import (menu) i dodawanie punktu ------------------------------
-    def _edit_add_dialog(self, coords: str = "", address: str = "", lookup: Optional[Callable] = None) -> Optional[ET.Element]:
+    def _edit_add_dialog(self, coords: str = "", address: str = "", lookup: Optional[Callable] = None,
+                         edit_el: Optional[ET.Element] = None) -> Optional[ET.Element]:
         """Okno nowego punktu; ``coords`` i ``address`` (np. z mapy) wstępnie wypełniają dane.
         Zwraca dodany punkt albo None po anulowaniu.
         ``lookup(setter)`` – opcjonalne dociąganie adresu w tle: wywołuje ``setter(adres)``, gdy adres jest znany
@@ -2372,14 +2535,21 @@ class App:
         self._edit_close_editor(commit=True)
         if doc is None:
             return None
-        dlg, body, footer = dialogs.make_shell(self, t("edit_add_title"), width=560)
+        dlg, body, footer = dialogs.make_shell(self, t("edit_point_title" if edit_el is not None else "edit_add_title"),
+                                               width=560)
         pad = tk.Frame(body, background=p.card)
         pad.pack(fill="both", expand=True, padx=px(26), pady=px(22))
         pad.columnconfigure(1, weight=1)
-        nv, dv, cv = tk.StringVar(), tk.StringVar(), tk.StringVar(value=coords)
+        editing = edit_el is not None  # edycja istniejącego punktu (z menu na mapie) zamiast dodawania
+        if editing:
+            nv, dv = tk.StringVar(value=doc.name_of(edit_el)), tk.StringVar(value=doc.description_of(edit_el))
+            cv = tk.StringVar(value=doc.coords_of(edit_el))
+        else:
+            nv, dv, cv = tk.StringVar(), tk.StringVar(), tk.StringVar(value=coords)
         types = doc.known_types()
         err = tk.StringVar()
-        state = {"coll": next((i for i in range(len(doc.collection_labels())) if doc.is_protected(i)), 0)}
+        state = {"coll": doc.collection_index(edit_el) if editing else
+                 next((i for i in range(len(doc.collection_labels())) if doc.is_protected(i)), 0)}
 
         def label(row: int, key: str) -> None:
             ttk.Label(pad, text=t(key), style="Card.TLabel").grid(row=row, column=0, sticky="w",
@@ -2396,6 +2566,8 @@ class App:
         def type_changed(i: int) -> None:
             """Typ inny niż „Inne”: nazwa = nazwa typu i nie można jej zmienić (pole wyszarzone)."""
             ne = entries["edit_add_name"]
+            if editing:
+                return  # przy edycji nazwa pozostaje taka, jak ją wpisano
             if types[i] != favedit.TYPE_OTHER:
                 if ne.entry.cget("state") == "normal":
                     saved_name[0] = nv.get()
@@ -2407,7 +2579,8 @@ class App:
                 saved_name[0] = ""
 
         label(3, "edit_col_type")
-        type_sel = FSelect(pad, p, [self._type_label(x) for x in types], types.index(favedit.TYPE_OTHER),
+        type_sel = FSelect(pad, p, [self._type_label(x) for x in types],
+                           types.index(doc.type_of(edit_el) if editing else favedit.TYPE_OTHER),
                            on_change=type_changed, bg=p.card, width=340)
         type_sel.type_ids = list(types)
         type_sel._paint()
@@ -2467,8 +2640,9 @@ class App:
 
         def ok() -> None:
             name, coords = nv.get().strip(), cv.get().strip()
-            if not name:
-                err.set(t("edit_add_need_name"))
+            if not name and (not editing or (doc.name_of(edit_el)
+                                              and types[type_sel.index] == favedit.TYPE_OTHER)):
+                err.set(t("edit_add_need_name"))  # przy edycji blokada tylko dla punktu, który miał nazwę
                 return
             try:
                 favedit.FavDoc.parse_coords(coords)
@@ -2476,6 +2650,24 @@ class App:
                 err.set(t("edit_coords_bad"))
                 return
             type_id = types[type_sel.index]
+            if editing:
+                if type_id != doc.type_of(edit_el):
+                    owner = doc.type_owner(type_id, edit_el)
+                    if owner is not None:
+                        point = (doc.name_of(owner) or doc.description_of(owner)
+                                 or t("edit_point_unnamed", id=owner.get("id", "")))
+                        if not self.ask(t("edit_type_used", type=self._type_label(type_id), point=point,
+                                          other=self._type_label(favedit.TYPE_OTHER)), kind="warning"):
+                            return
+                        doc.set_type(owner, favedit.TYPE_OTHER)
+                    doc.set_type(edit_el, type_id)
+                doc.set_text(edit_el, "name", name)
+                doc.set_text(edit_el, "description", dv.get().strip())
+                doc.set_coords(edit_el, coords)
+                doc.move_to(edit_el, state["coll"])
+                result[0] = edit_el
+                dlg.destroy()
+                return
             owner = doc.type_owner(type_id, None)
             if owner is not None:
                 point = (doc.name_of(owner) or doc.description_of(owner)
@@ -2491,7 +2683,8 @@ class App:
         frow = tk.Frame(footer, background=p.bg)
         frow.pack(fill="x", padx=px(24), pady=px(16))
         self._btn(frow, t("btn_cancel"), dlg.destroy, bg=p.bg, minwidth=110).pack(side="right", padx=(px(8), 0))
-        self._btn(frow, t("edit_add_btn"), ok, accent=True, bg=p.bg, minwidth=110).pack(side="right")
+        self._btn(frow, t("edit_save_btn" if editing else "edit_add_btn"), ok, accent=True, bg=p.bg,
+                  minwidth=110).pack(side="right")
         dlg.bind("<Escape>", lambda e: dlg.destroy())
         if lookup is not None and not address:
             lookup(set_address)
@@ -2855,7 +3048,9 @@ class App:
         self._setting_row(card, 2, t("lbl_arch_format").rstrip(":"), t("set_format_desc"),
                           select(fmts, idx(self._fmt_codes, self.cfg.archive_format), self._on_fmt))
         self._setting_row(card, 3, t("set_console"), t("set_console_desc"),
-                          select(consoles, idx(CONSOLE_CODES, self.cfg.console), self._on_console), last=True)
+                          select(consoles, idx(CONSOLE_CODES, self.cfg.console), self._on_console))
+        self._setting_row(card, 4, t("set_map_group"), t("set_map_group_desc"),
+                          select(consoles, idx(CONSOLE_CODES, self.cfg.map_group), self._on_map_group), last=True)
 
         adb_card = self._card(page)
         ttk.Label(adb_card, text=t("grp_adb"), style="CardH3.TLabel").grid(row=0, column=0, sticky="w")
@@ -2963,6 +3158,18 @@ class App:
             if CONSOLE_CODES[i] == "on":
                 self.cfg.console_collapsed = "1"  # po włączeniu dziennik jest domyślnie ukryty
             self._apply_appearance(console=CONSOLE_CODES[i])
+
+    def _on_map_group(self, i: int) -> None:
+        self.cfg.map_group = CONSOLE_CODES[i]
+        self.cfg.save()
+        view = getattr(self, "_map_view", None)
+        try:  # otwarty podgląd mapy stosuje ustawienie od razu
+            if view is not None and view.winfo_exists():
+                view.group_on = self.cfg.map_group != "off"
+                view._spread = None
+                view.redraw()
+        except tk.TclError:
+            pass
 
     def _on_fmt(self, i: int) -> None:
         self.cfg.archive_format = self._fmt_codes[i]

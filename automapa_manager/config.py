@@ -30,6 +30,7 @@ class Config:
     last_fav_file: str = ""
     last_edit_file: str = ""
     console: str = "off"  # on | off – konsola (dziennik operacji)
+    map_group: str = "on"  # on | off – grupowanie nakładających się punktów na mapie
     console_collapsed: str = "1"  # 1 = ukryta w panelu postępu
 
     @staticmethod

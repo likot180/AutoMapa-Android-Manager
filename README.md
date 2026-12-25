@@ -4,6 +4,13 @@ Desktop app for managing the data of the AutoMapa Android app (`pl.aqurat.automa
 backups and restores, installing the APK and uploading maps. The interface follows the look of
 Windows 11 Settings (light/dark theme, rounded sections, sidebar navigation).
 
+## New in 1.3.0
+
+- Map: moving points (drag the selected marker or use "Move" in the menu), right-click menu, grouping of overlapping
+  points, button tooltips and an on-disk tile cache.
+- Text fields: Cut / Copy / Paste / Select all menu and a × button that clears the field.
+- Favorites table: clicking outside a field saves the change, and a point name cannot be saved empty.
+
 Author: Piotr Deres ([likoton.pl](https://likoton.pl)). License: GNU AGPL v3 (`LICENSE`).
 Source code: https://github.com/likot180/AutoMapa-Android-Manager. Polish version: [README.pl.md](README.pl.md).
 
@@ -46,12 +53,16 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
 - **Favorite points → Edit** – load `default.fav.xml` from the device, a file or a backup (and merge more files), edit points
   in a table (name, description, coordinates, type, collection), add points, sort, select with checkboxes, delete or move groups of points, delete collections, choose collection colors, import from CSV/GPX/KML with field mapping, export to CSV/GPX/KML, show points on a built-in OpenStreetMap map (or in the browser with Leaflet),
   send to the device (the previous device file is backed up first). The type of each point is shown as an icon in the table, in type lists and on the map.
+  A cell edit is confirmed with Enter or by clicking outside the field (Esc cancels); a point name cannot be empty.
   The **Map** window ("Favorite points on the map") has a combined search (addresses via OpenStreetMap Nominatim and your favorites), adding a point
-  at a found address or at a spot picked on the map (with reverse geocoding), a legend with collection filter (show/hide a collection), a button that centers the view on the visible points, a point popup, full-screen mode (F11 or the button) and a theme-matched title bar.
+  at a found address or at a spot picked on the map (with reverse geocoding), a legend with collection filter (show/hide a collection), a button that centers the view on the visible points, a point popup, a right-click menu (edit, move, delete, add point, copy coordinates), moving a point by dragging its selected marker (Esc cancels, Ctrl+Z undoes), full-screen mode (F11 or the button) and a theme-matched title bar.
+  Overlapping points are merged into a numbered group: clicking it zooms in, and points at the same spot fan out.
+  Map and legend buttons have tooltips. Downloaded tiles are kept in the `tiles` subfolder of the configuration
+  directory (not downloaded again for 14 days, 300 MB at most; visited places also show without a network).
 - **Favorite points → Convert** – converts a favorites file in the old `.fav` format (usually `default.fav`) to `.fav.xml`
   (always `default.fav.xml`); the result is saved next to the source file by default.
 - **Settings** – language (system/Polish/English), theme (system/light/dark), archive format, operation log
-  on/off (off by default; when on, it is hidden by default and can be shown in the progress bar).
+  on/off (off by default; when on, it is hidden by default and can be shown in the progress bar), grouping of points on the map (on by default).
   The configuration is stored in `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).
 - **About** – app, ADB and 7-Zip versions, author, licenses (one window: the app's AGPL, the list of bundled
   components and their full license texts), support links.
@@ -59,6 +70,8 @@ On the phone, enable USB debugging (Developer options) and accept the "Allow USB
 While an operation runs, a progress bar appears at the bottom of the window (next to Settings and About):
 operation name, current message, percentage and Cancel. If the device is disconnected during an operation, the
 operation is aborted with a short message instead of raw adb errors. Messages returned by adb in the Wi-Fi dialog are translated into the interface language. On exit the app asks whether to stop the adb server too.
+
+Text fields have a right-click menu (Cut, Copy, Paste, Select all) and a × button that clears them.
 
 ## Backup archive layout
 

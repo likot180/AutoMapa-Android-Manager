@@ -11,6 +11,7 @@ import math
 import struct
 import sys
 import tkinter as tk
+import tkinter.font as tkfont
 import webbrowser
 import zlib
 from typing import Callable, Optional, Sequence
@@ -1014,9 +1015,179 @@ class FSelect(tk.Canvas):
 # ----------------------------------------------------------------------
 # pole tekstowe
 # ----------------------------------------------------------------------
+_FALLBACK_LABELS = {"ctx_cut": "Cut", "ctx_copy": "Copy", "ctx_paste": "Paste", "ctx_select_all": "Select all"}
+translate: Callable[[str], str] = lambda key: _FALLBACK_LABELS.get(key, key)  # podmieniane przez aplikację (język)
+_text_menu: dict = {"anchor": None}
+
+
+def _close_text_menu() -> bool:
+    a, _text_menu["anchor"] = _text_menu["anchor"], None
+    if a is None:
+        return False
+    was_open = False
+    try:
+        fly = getattr(a, "_flyout", None)
+        if fly is not None:
+            fly.close()
+            was_open = True
+        a.destroy()
+    except tk.TclError:
+        pass
+    return was_open
+
+
+def attach_text_menu(widget: tk.Misc, pal: theme.Palette) -> None:
+    """Menu prawego przycisku pola tekstowego (tk.Entry lub tk.Text): Wytnij, Kopiuj, Wklej, Zaznacz wszystko.
+    Pokazuje tylko pozycje, które mają sens: bez zaznaczenia nie ma Wytnij/Kopiuj, w polu tylko do odczytu nie ma
+    Wytnij/Wklej."""
+    is_text = isinstance(widget, tk.Text)
+    widget._menu_active = False
+    widget.configure(exportselection=False)  # zaznaczenie zostaje po przejęciu fokusu przez menu
+    overlay: list = [None]
+    if is_text:
+        try:  # zaznaczenie widoczne także bez fokusu (gdy otwarte jest menu)
+            widget.configure(inactiveselectbackground=widget.cget("selectbackground"))
+        except tk.TclError:
+            pass
+
+    def drop_overlay() -> None:
+        if overlay[0] is not None:
+            try:
+                overlay[0].destroy()
+            except tk.TclError:
+                pass
+            overlay[0] = None
+
+    def show_overlay(rng) -> None:
+        """tk.Entry bez fokusu nie rysuje zaznaczenia – na czas menu pokazuje je nakładka z zaznaczonym tekstem."""
+        drop_overlay()
+        if rng is None or is_text:
+            return
+        try:
+            first, last = rng
+            font = tkfont.Font(root=widget, font=widget.cget("font"))
+            text = widget.get()
+            scroll = widget.xview()[0] * font.measure(text)
+            x0 = int(font.measure(text[:first]) - scroll) + 1  # 1 px: wewnętrzny margines pola
+            wd = font.measure(text[first:last])
+            vis0, vis1 = max(x0, 0), min(x0 + wd, widget.winfo_width())
+            if vis1 <= vis0:
+                return
+            lh = font.metrics("linespace")
+            lab = tk.Label(widget, text=text[first:last], font=font, borderwidth=0, padx=0, pady=0,
+                           background=widget.cget("selectbackground"), foreground=widget.cget("selectforeground"))
+            lab.place(x=x0, y=max((widget.winfo_height() - lh) // 2, 0), height=lh, width=wd)
+            overlay[0] = lab
+        except (tk.TclError, IndexError, TypeError):
+            pass
+
+    def has_selection() -> bool:
+        try:
+            return bool(widget.tag_ranges("sel")) if is_text else bool(widget.selection_present())
+        except tk.TclError:
+            return False
+
+    def select_all() -> None:
+        if is_text:
+            widget.tag_add("sel", "1.0", "end-1c")
+        else:
+            widget.select_range(0, "end")
+            widget.icursor("end")
+
+    def open_menu_at(e) -> None:
+        editable = str(widget.cget("state")) == "normal"
+        sel = has_selection()
+        sel_range = None
+        if sel and not is_text:
+            sel_range = (widget.index("sel.first"), widget.index("sel.last"))
+
+        def restore() -> None:
+            """Po zamknięciu menu pole znów ma fokus i zaznaczenie sprzed kliknięcia."""
+            widget._menu_active = False
+            drop_overlay()
+            if not widget.winfo_exists():
+                return
+            widget.focus_set()
+            if sel_range is not None:
+                widget.select_range(*sel_range)
+
+        def act(fn: Callable[[], None]) -> Callable[[], None]:
+            def run() -> None:
+                if not widget.winfo_exists():
+                    return
+                restore()
+                fn()
+            return run
+
+        def paste() -> None:
+            if sel_range is not None:
+                widget.icursor(sel_range[0])  # wklejenie zastępuje zaznaczenie w jego miejscu
+            widget.event_generate("<<Paste>>")
+
+        items = []
+        if editable and sel:
+            items.append((translate("ctx_cut"), act(lambda: widget.event_generate("<<Cut>>"))))
+        if sel:
+            items.append((translate("ctx_copy"), act(lambda: widget.event_generate("<<Copy>>"))))
+        if editable:
+            items.append((translate("ctx_paste"), act(paste)))
+        items.append((translate("ctx_select_all"), act(select_all)))
+        top = widget.winfo_toplevel()
+        was_open = _close_text_menu()
+        widget._menu_active = True  # pole nie może uznać utraty fokusu za koniec edycji
+
+        def show() -> None:
+            if not widget.winfo_exists():
+                return
+            anchor = tk.Frame(top, width=1, height=1, background=pal.bg)
+            _text_menu["anchor"] = anchor
+            anchor.pal = pal  # open_menu traktuje kotwicę jak listę wyboru
+            anchor.place(x=e.x_root - top.winfo_rootx(), y=e.y_root - top.winfo_rooty())
+            top.update_idletasks()
+            open_menu(anchor, [label for label, _ in items], lambda i: widget.after(20, items[i][1]))
+            show_overlay(sel_range)
+
+            def closed() -> None:
+                anchor.destroy()
+                widget.after(150, lambda: restore() if widget.winfo_exists() and widget._menu_active else None)
+            anchor.on_close = closed
+
+        widget.focus_set()
+        if was_open:  # zamknięcie poprzedniego menu wywołuje zdarzenia, które zamknęłyby też nowe
+            widget.after(120, show)
+        else:
+            show()
+
+    widget.bind("<Button-3>", open_menu_at, add="+")
+
+
+def attach_clear_button(entry: tk.Entry, pal: theme.Palette) -> None:
+    """Przycisk × wewnątrz zwykłego tk.Entry (np. edytora komórki): widoczny, gdy pole nie jest puste."""
+    var = tk.StringVar(master=entry, value=entry.get())
+    entry.configure(textvariable=var)
+    icons = bool(theme.ICON_FAMILY)
+    btn = tk.Label(entry, text="\ue711" if icons else "×", font=theme.F["icon"] if icons else theme.F["base"],
+                   background=entry.cget("background"), foreground=pal.muted, cursor="hand2", borderwidth=0, padx=px(4))
+    btn.bind("<Enter>", lambda e: btn.configure(foreground=pal.fg))
+    btn.bind("<Leave>", lambda e: btn.configure(foreground=pal.muted))
+    btn.bind("<Button-1>", lambda e: (var.set(""), entry.focus_set()))
+
+    def sync(*_a) -> None:
+        try:
+            if var.get():
+                btn.place(relx=1.0, x=-px(2), rely=0.5, anchor="e")
+            else:
+                btn.place_forget()
+        except tk.TclError:
+            pass
+
+    var.trace_add("write", sync)
+    sync()
+
+
 class FEntry(tk.Canvas):
     def __init__(self, parent, pal: theme.Palette, textvariable: Optional[tk.StringVar] = None,
-                 width: int = 260, bg: Optional[str] = None, show: str = ""):
+                 width: int = 260, bg: Optional[str] = None, show: str = "", clearable: bool = True):
         super().__init__(parent, width=px(width), height=px(36), background=bg or pal.card,
                          highlightthickness=0, borderwidth=0)
         self.pal, self._focus = pal, False
@@ -1028,10 +1199,24 @@ class FEntry(tk.Canvas):
                               selectbackground=pal.accent, selectforeground=pal.accent_fg, font=theme.F["base"], show=show)
         self._win = self.create_window(px(10), px(18), anchor="w", window=self.entry)
         self._width = 0
+        attach_text_menu(self.entry, pal)
+        # przycisk × czyszczący pole (jak w wyszukiwarce); nie w polach haseł i w bardzo wąskich
+        self._var = textvariable if textvariable is not None else tk.StringVar()
+        self.entry.configure(textvariable=self._var)
+        self._clear = clearable and not show and width >= 120
+        self._xhover, self._xbg = False, None
+        icons = bool(theme.ICON_FAMILY)
+        self._x = self.create_text(0, px(18), text="\ue711" if icons else "×", fill=pal.muted,
+                                   font=theme.F["icon"] if icons else theme.F["base"], state="hidden")
+        if self._clear:
+            self._var.trace_add("write", lambda *a: self._sync())
+            self.bind("<Motion>", self._x_motion, add="+")
+            self.bind("<Leave>", lambda e: self._x_set(False), add="+")
+            self._sync()
         self.entry.bind("<FocusIn>", lambda e: self._set_focus(True))
         self.entry.bind("<FocusOut>", lambda e: self._set_focus(False))
         self.bind("<Configure>", self._on_configure)
-        self.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self.bind("<Button-1>", self._click)
 
     def _set_focus(self, v: bool) -> None:
         self._focus = v
@@ -1040,73 +1225,20 @@ class FEntry(tk.Canvas):
     def _on_configure(self, e) -> None:
         if e.width != self._width:
             self._width = e.width
-            self.itemconfigure(self._win, width=max(e.width - px(20), 10))
+            self.itemconfigure(self._win, width=max(e.width - px(20) - (px(24) if self._clear else 0), 10))
         self._shape.resize(e.width, e.height)
         self.coords(self._focus_line, px(3), e.height - 1, e.width - px(3), e.height - 1)
-
-    def focus_set(self) -> None:  # type: ignore[override]
-        self.entry.focus_set()
-
-    def set_enabled(self, enabled: bool) -> None:
-        """Wyłączone pole jest wyszarzone i nie przyjmuje wpisywania."""
-        p = self.pal
-        self.entry.configure(state="normal" if enabled else "disabled", disabledforeground=p.muted,
-                             disabledbackground=p.input_fill)
-        self.configure(cursor="" if enabled else "arrow")
-
-
-class FSearch(FEntry):
-    """Pole wyszukiwania jak w Windows 11: lupa po lewej, przycisk czyszczenia (×) wewnątrz pola po prawej."""
-
-    def __init__(self, parent, pal: theme.Palette, textvariable: tk.StringVar, width: int = 280,
-                 bg: Optional[str] = None, placeholder: str = ""):
-        super().__init__(parent, pal, textvariable, width=width, bg=bg)
-        self._var = textvariable
-        self._hint = None
-        if placeholder:
-            # podpowiedź w pustym polu: etykieta nad polem tekstowym (okna osadzone zasłaniają zwykłe elementy płótna)
-            label = tk.Label(self, text=placeholder, background=pal.input_fill, foreground=pal.muted,
-                             font=theme.F["base"], anchor="w", cursor="xterm")
-            label.bind("<Button-1>", lambda e: self.entry.focus_set())
-            self._hint = self.create_window(px(36) + 2, px(18), anchor="w", window=label,
-                                            state="hidden" if textvariable.get() else "normal")
-        icons = bool(theme.ICON_FAMILY)
-        font = theme.F["icon"] if icons else theme.F["base"]
-        self._lupe = self.create_text(px(18), px(18), text="" if icons else "⌕", fill=pal.muted, font=font)
-        self._x = self.create_text(0, px(18), text="" if icons else "×", fill=pal.muted, font=font,
-                                   state="hidden")
-        self.coords(self._win, px(36), px(18))
-        self._var.trace_add("write", lambda *a: self._sync())
-        self._xhover = False
-        self._xbg = None
-        self.bind("<Button-1>", self._click)
-        self.bind("<Motion>", self._x_motion, add="+")
-        self.bind("<Leave>", lambda e: self._x_set(False), add="+")
+        self.coords(self._x, e.width - px(20), e.height // 2)
+        self.tag_raise(self._x)
 
     def _sync(self) -> None:
         try:
             self.itemconfigure(self._x, state="normal" if self._var.get() else "hidden")
-            if self._hint is not None:
-                self.itemconfigure(self._hint, state="hidden" if self._var.get() else "normal")
         except tk.TclError:
             pass
 
-    def _on_configure(self, e) -> None:
-        if e.width != self._width:
-            self._width = e.width
-            self.itemconfigure(self._win, width=max(e.width - px(36) - px(40), 10))
-        self._shape.resize(e.width, e.height)
-        self.coords(self._focus_line, px(3), e.height - 1, e.width - px(3), e.height - 1)
-        self.coords(self._x, e.width - px(20), e.height // 2)
-        self.coords(self._lupe, px(18), e.height // 2)
-        if self._hint is not None:
-            self.coords(self._hint, px(36) + 2, e.height // 2)
-            self.itemconfigure(self._hint, width=max(e.width - px(36) - px(40), 10))
-        for item in (self._lupe, self._x):
-            self.tag_raise(item)
-
     def _over_x(self, e) -> bool:
-        return bool(self._var.get()) and e.x >= self.winfo_width() - px(38)
+        return self._clear and bool(self._var.get()) and e.x >= self.winfo_width() - px(38)
 
     def _x_motion(self, e) -> None:
         self._x_set(self._over_x(e))
@@ -1135,6 +1267,60 @@ class FSearch(FEntry):
             self._var.set("")
             self._x_set(False)
         self.entry.focus_set()
+
+    def focus_set(self) -> None:  # type: ignore[override]
+        self.entry.focus_set()
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Wyłączone pole jest wyszarzone i nie przyjmuje wpisywania."""
+        p = self.pal
+        self.entry.configure(state="normal" if enabled else "disabled", disabledforeground=p.muted,
+                             disabledbackground=p.input_fill)
+        self.configure(cursor="" if enabled else "arrow")
+
+
+class FSearch(FEntry):
+    """Pole wyszukiwania jak w Windows 11: lupa po lewej, przycisk czyszczenia (×) wewnątrz pola po prawej."""
+
+    def __init__(self, parent, pal: theme.Palette, textvariable: tk.StringVar, width: int = 280,
+                 bg: Optional[str] = None, placeholder: str = ""):
+        self._hint = None
+        super().__init__(parent, pal, textvariable, width=width, bg=bg)
+        if placeholder:
+            # podpowiedź w pustym polu: etykieta nad polem tekstowym (okna osadzone zasłaniają zwykłe elementy płótna)
+            label = tk.Label(self, text=placeholder, background=pal.input_fill, foreground=pal.muted,
+                             font=theme.F["base"], anchor="w", cursor="xterm")
+            label.bind("<Button-1>", lambda e: self.entry.focus_set())
+            # podpowiedź leży nad polem – prawy przycisk też ma otwierać menu (Wklej w pustym polu)
+            label.bind("<Button-3>", lambda e: self.entry.event_generate("<Button-3>", rootx=e.x_root, rooty=e.y_root))
+            self._hint = self.create_window(px(36) + 2, px(18), anchor="w", window=label,
+                                            state="hidden" if textvariable.get() else "normal")
+        icons = bool(theme.ICON_FAMILY)
+        font = theme.F["icon"] if icons else theme.F["base"]
+        self._lupe = self.create_text(px(18), px(18), text="" if icons else "⌕", fill=pal.muted, font=font)
+        self.coords(self._win, px(36), px(18))
+
+    def _sync(self) -> None:
+        try:
+            super()._sync()
+            if self._hint is not None:
+                self.itemconfigure(self._hint, state="hidden" if self._var.get() else "normal")
+        except tk.TclError:
+            pass
+
+    def _on_configure(self, e) -> None:
+        if e.width != self._width:
+            self._width = e.width
+            self.itemconfigure(self._win, width=max(e.width - px(36) - px(40), 10))
+        self._shape.resize(e.width, e.height)
+        self.coords(self._focus_line, px(3), e.height - 1, e.width - px(3), e.height - 1)
+        self.coords(self._x, e.width - px(20), e.height // 2)
+        self.coords(self._lupe, px(18), e.height // 2)
+        if self._hint is not None:
+            self.coords(self._hint, px(36) + 2, e.height // 2)
+            self.itemconfigure(self._hint, width=max(e.width - px(36) - px(40), 10))
+        for item in (self._lupe, self._x):
+            self.tag_raise(item)
 
 
 class FScrollbar(tk.Canvas):

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import base64
 import math
+import os
+import time
 import queue
 import tkinter as tk
 import urllib.request
@@ -15,6 +17,7 @@ from typing import Optional
 import tkinter.font as tkfont
 
 from . import __version__, theme, typeicons
+from .config import config_dir
 from .widgets import _circle, draw_chevron, draw_round, px, render
 
 
@@ -35,6 +38,40 @@ TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = f"AutoMapaAndroidManager/{__version__} (desktop favorites viewer)"
 TEMP_COLOR = "#d32f2f"
 ATTRIBUTION ="© OpenStreetMap contributors"
+CACHE_MAX_AGE = 14 * 86400  # świeży kafelek z dysku nie wymaga pobierania
+CACHE_MAX_BYTES = 300 * 1024 * 1024
+_pruned = False
+
+
+def _cache_path(key: tuple):
+    z, x, y = key
+    return config_dir() / "tiles" / str(z) / str(x) / f"{y}.png"
+
+
+def _prune_cache() -> None:
+    """Przy pierwszym użyciu usuwa najstarsze kafelki, gdy pamięć podręczna przekracza limit."""
+    global _pruned
+    if _pruned:
+        return
+    _pruned = True
+    try:
+        files = []
+        total = 0
+        for root, _dirs, names in os.walk(config_dir() / "tiles"):
+            for n in names:
+                fp = os.path.join(root, n)
+                st = os.stat(fp)
+                files.append((st.st_mtime, st.st_size, fp))
+                total += st.st_size
+        if total <= CACHE_MAX_BYTES:
+            return
+        for _mt, size, fp in sorted(files):
+            os.remove(fp)
+            total -= size
+            if total <= CACHE_MAX_BYTES * 0.8:
+                break
+    except OSError:
+        pass
 
 
 def _world(lat: float, lon: float, zoom: int) -> tuple[float, float]:
@@ -66,6 +103,7 @@ class MapView(tk.Canvas):
         self._requested: set[tuple] = set()
         self._queue: queue.Queue = queue.Queue()
         self._pool = ThreadPoolExecutor(max_workers=4)
+        self._pool.submit(_prune_cache)
         self._dead = False
         self._press: Optional[tuple[int, int]] = None
         self._moved = False
@@ -75,6 +113,21 @@ class MapView(tk.Canvas):
         self.pick_mode = False  # kliknięcie mapy wybiera miejsce nowego punktu
         self.on_pick = None  # callback(lat, lon) w trybie wyboru
         self.on_filter = None  # callback po zmianie filtra kolekcji
+        self.on_move = None  # callback(indeks, lat, lon) po przeciągnięciu zaznaczonego znacznika
+        self.on_context = None  # callback(indeks lub None, lat, lon) po kliknięciu prawym przyciskiem
+        self.on_context_close = None  # callback: zamknięcie otwartego menu kontekstowego
+        self.tips: dict[str, str] = {}  # podpowiedzi przycisków (ustawiane przez aplikację w bieżącym języku)
+        self._tip_job = None
+        self.group_on = True  # grupowanie nakładających się znaczników
+        self._groups: list[tuple[float, float, list[int]]] = []  # (x, y, indeksy) widocznych grup na ekranie
+        self._grouped: set[int] = set()
+        self._spread: Optional[tuple[tuple[float, float], dict[int, tuple[float, float]], int]] = None
+        self._mpressed = False
+        self._mmode: Optional[int] = None  # tryb „Przesuń” z menu: punkt podąża za wskaźnikiem do kliknięcia
+        self._mcand = False  # wciśnięto zaznaczony znacznik: przeciągnięcie przesuwa punkt, a nie mapę
+        self._mdrag: Optional[int] = None  # indeks przeciąganego punktu
+        self._mdrag_pos: Optional[tuple[float, float]] = None
+        self._moff = (0, 0)  # odstęp wskaźnika od środka znacznika w chwili chwycenia
         self.hidden: set[int] = set()  # ukryte kolekcje (coll_index) – filtr w legendzie
         self.legend_title = ""
         self._legend_box: Optional[tuple[float, float, float, float]] = None
@@ -93,12 +146,14 @@ class MapView(tk.Canvas):
         self._hov_targets: dict = {}  # klucz -> (x0, y0, x1, y1, promień, element nad którym leży podświetlenie)
         self._hovkey = None  # element interfejsu pod wskaźnikiem (przycisk, nagłówek legendy, wiersz legendy)
         self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<ButtonPress-3>", self._on_context)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", lambda e: (self._set_cursor("arrow"), self._set_hover(None)))
         self.bind("<Double-Button-1>", self._on_double)
+        self.bind("<Triple-Button-1>", self._on_press)
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Button-4>", lambda e: self._zoom_at(1, e.x, e.y))
         self.bind("<Button-5>", lambda e: self._zoom_at(-1, e.x, e.y))
@@ -106,9 +161,147 @@ class MapView(tk.Canvas):
         self.after(100, self._pump)
 
     # ---- dane -----------------------------------------------------------
+    def _ll(self, i: int) -> tuple[float, float]:
+        if i == self._mdrag and self._mdrag_pos is not None:
+            return self._mdrag_pos
+        pt = self.points[i]
+        return pt["lat"], pt["lon"]
+
+    def _pos(self, i: int) -> tuple[float, float]:
+        """Położenie punktu na ekranie; punkty rozsuniętej grupy leżą na okręgu wokół jej środka."""
+        if self._spread is not None and i in self._spread[1] and i != self._mdrag:
+            cx, cy = self._screen(*self._spread[0])
+            dx, dy = self._spread[1][i]
+            return cx + dx, cy + dy
+        return self._screen(*self._ll(i))
+
+    def _make_groups(self, w: int, h: int) -> None:
+        """Łączy znaczniki, które na ekranie zachodzą na siebie (zaznaczony i przesuwany zostają osobno)."""
+        self._groups, self._grouped = [], set()
+        if not self.group_on:
+            return
+        r2 = px(24) ** 2
+        clusters: list[list] = []
+        for i, pt in enumerate(self.points):
+            if pt["coll_index"] in self.hidden or i == self._selected or i == self._mdrag:
+                continue
+            if self._spread is not None and i in self._spread[1]:
+                continue
+            sx, sy = self._screen(*self._ll(i))
+            if not (-40 < sx < w + 40 and -40 < sy < h + 40):
+                continue
+            for c in clusters:
+                if (c[0] - sx) ** 2 + (c[1] - sy) ** 2 <= r2:
+                    c[2].append(i)
+                    n = len(c[2])
+                    c[0] += (sx - c[0]) / n
+                    c[1] += (sy - c[1]) / n
+                    break
+            else:
+                clusters.append([sx, sy, [i]])
+        self._groups = [(c[0], c[1], c[2]) for c in clusters if len(c[2]) > 1]
+        self._grouped = {i for g in self._groups for i in g[2]}
+
+    def _group_at(self, x: float, y: float):
+        for g in self._groups:
+            if (g[0] - x) ** 2 + (g[1] - y) ** 2 <= px(17) ** 2:
+                return g
+        return None
+
+    def _open_group(self, g) -> None:
+        """Kliknięcie grupy: przybliża mapę tak, by punkty się rozdzieliły; punkty w tym samym miejscu rozsuwa wachlarzem."""
+        idx = g[2]
+        lats = [self.points[i]["lat"] for i in idx]
+        lons = [self.points[i]["lon"] for i in idx]
+        w, h = max(self.winfo_width(), 200), max(self.winfo_height(), 200)
+        xa, ya = _world(max(lats), min(lons), MAX_ZOOM)
+        xb, yb = _world(min(lats), max(lons), MAX_ZOOM)
+        if max(abs(xb - xa), abs(yb - ya)) < px(24):  # praktycznie to samo miejsce – zbliżenie nic nie da
+            center = (sum(lats) / len(idx), sum(lons) / len(idx))
+            n = len(idx)
+            rad = px(26) + px(3) * n
+            offs = {i: (rad * math.cos(-math.pi / 2 + 2 * math.pi * k / n), rad * math.sin(-math.pi / 2 + 2 * math.pi * k / n))
+                    for k, i in enumerate(idx)}
+            self._spread = (center, offs, self.zoom)
+            self.redraw()
+            return
+        target = min(self.zoom + 1, MAX_ZOOM)
+        for z in range(MAX_ZOOM, self.zoom, -1):
+            xa, ya = _world(max(lats), min(lons), z)
+            xb, yb = _world(min(lats), max(lons), z)
+            if abs(xb - xa) <= w - px(140) and abs(yb - ya) <= h - px(140):
+                target = z
+                break
+        self.zoom = target
+        xa, ya = _world(max(lats), min(lons), target)
+        xb, yb = _world(min(lats), max(lons), target)
+        self.cx, self.cy = (xa + xb) / 2, (ya + yb) / 2
+        self.redraw()
+
+    def cancel_drag(self) -> bool:
+        """Przerywa przesuwanie znacznika (Esc); True, gdy coś przerwano."""
+        if self._mdrag is None:
+            return False
+        self._mdrag = self._mdrag_pos = self._mmode = None
+        self._mcand = False
+        self._drag_active = False
+        self.redraw()
+        self._refresh_cursor()
+        return True
+
+    @property
+    def moving(self) -> bool:
+        return self._mmode is not None
+
+    def start_move(self, index: int) -> None:
+        """Tryb „Przesuń”: znacznik podąża za wskaźnikiem, a kliknięcie ustawia go w nowym miejscu (Esc anuluje)."""
+        self._selected = index
+        self._mmode = self._mdrag = index
+        pt = self.points[index]
+        self._mdrag_pos = (pt["lat"], pt["lon"])  # punkt zostaje na miejscu; rusza dopiero za wskaźnikiem
+        self._moff = None
+        self._mpressed = False
+        self._press, self._moved = None, False  # stare naciśnięcie nie może wpływać na nowe przesuwanie
+        self.redraw()
+        # wskaźnik myszy staje na punkcie, więc przesuwanie zaczyna się od jego bieżącego położenia
+        sx, sy = self._screen(*self._mdrag_pos)
+        sx = int(max(1, min(sx, self.winfo_width() - 2)))
+        sy = int(max(1, min(sy, self.winfo_height() - 2)))
+        try:
+            self.event_generate("<Motion>", warp=True, x=sx, y=sy)
+        except tk.TclError:
+            pass
+        self._refresh_cursor()
+
+    def _move_pos(self, e) -> tuple[float, float]:
+        """Położenie przesuwanego punktu przy wskaźniku: zachowuje odstęp, w jakim wskaźnik znalazł się nad mapą."""
+        if self._moff is None and self._mdrag_pos is not None:
+            sx, sy = self._screen(*self._mdrag_pos)
+            self._moff = (sx - e.x, sy - e.y)
+        off = self._moff or (0, 0)
+        return self.latlon_at(e.x + off[0], e.y + off[1])
+
+    def _on_context(self, e) -> None:
+        """Prawy przycisk: menu punktu (na znaczniku) albo menu miejsca na mapie; w trybach wyboru i przesuwania – nic."""
+        if self.on_context_close is not None:
+            self.on_context_close()  # nowe menu zastępuje poprzednie
+        if (self.on_context is None or self.pick_mode or self._mmode is not None or self._hit_button(e.x, e.y)
+                or self._inside(self._legend_box, e.x, e.y)
+                or (self._selected is not None and self._inside(self._popup_box, e.x, e.y))):
+            return
+        if self._group_at(e.x, e.y) is not None:
+            return
+        hit = self._marker_at(e.x, e.y)
+        if hit is not None:
+            self._selected = hit
+            self.redraw()
+        lat, lon = self.latlon_at(e.x, e.y)
+        self.on_context(hit, lat, lon, e.x, e.y)
+
     def set_points(self, points: list[dict], legend: list[tuple[str, str, int]], refit: bool = True) -> None:
         """``legend``: (kolor, tekst, coll_index) – klikalne pozycje filtrujące po kolekcji."""
         self.points, self.legend, self._selected = points, legend, None
+        self._spread = None
         if refit:
             self.fit()
         else:
@@ -140,12 +333,30 @@ class MapView(tk.Canvas):
     # ---- kafelki --------------------------------------------------------
     def _fetch(self, key: tuple) -> None:
         z, x, y = key
+        path = _cache_path(key)
+        stale = None
+        try:  # kafelek z dysku: świeży od razu, przeterminowany tylko gdy nie uda się pobrać nowego
+            data = path.read_bytes()
+            if data and time.time() - path.stat().st_mtime < CACHE_MAX_AGE:
+                self._queue.put((key, data))
+                return
+            stale = data or None
+        except OSError:
+            pass
         try:
             req = urllib.request.Request(TILE_URL.format(z=z, x=x, y=y), headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=12) as r:
-                self._queue.put((key, r.read()))
-        except Exception:  # noqa: BLE001 - brak sieci / blokada: kafelek zostaje pusty
-            self._queue.put((key, None))
+                data = r.read()
+            self._queue.put((key, data))
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        except Exception:  # noqa: BLE001 - brak sieci / blokada: stary kafelek albo pusty
+            self._queue.put((key, stale))
 
     def _pump(self) -> None:
         if self._dead:
@@ -200,21 +411,34 @@ class MapView(tk.Canvas):
                     if key not in self._requested:
                         self._requested.add(key)
                         self._pool.submit(self._fetch, key)
+        if self._spread is not None and self._spread[2] != self.zoom:
+            self._spread = None  # rozsunięcie dotyczy tylko bieżącego powiększenia
+        self._make_groups(w, h)
+        if self._spread is not None:
+            cx, cy = self._screen(*self._spread[0])
+            for dx, dy in self._spread[1].values():
+                self.create_line(cx, cy, cx + dx, cy + dy, fill="#6b6b6b", width=1)
+            self.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#6b6b6b", outline="")
         for i, pt in enumerate(self.points):
-            if pt["coll_index"] in self.hidden:
+            if pt["coll_index"] in self.hidden or i in self._grouped:
                 continue
-            sx, sy = self._screen(pt["lat"], pt["lon"])
+            sx, sy = self._pos(i)
             if -20 < sx < w + 20 and -20 < sy < h + 20:
                 if "type_id" in pt:
                     img = typeicons.marker_image(pt["color"], px(32 if i == self._selected else 26), pt["type_id"])
                 else:
                     img = marker_image(pt["color"], i == self._selected)
                 self.create_image(sx, sy, image=img)
+        for gx, gy, idx in self._groups:
+            r = px(15)
+            self.create_oval(gx - r - 1, gy - r - 1, gx + r + 1, gy + r + 1, fill="#6b6b6b", outline="")
+            self.create_oval(gx - r, gy - r, gx + r, gy + r, fill=self.pal.accent, outline="#ffffff", width=px(2))
+            self.create_text(gx, gy, text=str(len(idx)), fill=self.pal.accent_fg, font=theme.F["bold"])
         if self.temp is not None:
             sx, sy = self._screen(*self.temp)
             if -20 < sx < w + 20 and -20 < sy < h + 20:
                 self.create_image(sx, sy, image=marker_image(TEMP_COLOR, True))
-        if self._selected is not None:
+        if self._selected is not None and self._mdrag is None:
             self._draw_popup(self.points[self._selected])
         self._draw_ui(w, h)
 
@@ -222,7 +446,7 @@ class MapView(tk.Canvas):
         """Dymek punktu: ciemniejsze tło z nazwą i jaśniejsza sekcja z opisem (jak tło i karty w aplikacji);
         etykiety są przygaszone, a wartości pogrubione."""
         p = self.pal
-        sx, sy = self._screen(pt["lat"], pt["lon"])
+        sx, sy = self._pos(self._selected) if self._selected is not None else self._screen(pt["lat"], pt["lon"])
         title, *rest = pt["lines"]
         side, gap = px(14), px(3)
         small = theme.F["small"]
@@ -273,6 +497,7 @@ class MapView(tk.Canvas):
         ifont = theme.F["icon"] if icons else theme.F["small"]
         self._buttons = []
         self._hov_targets = {}
+        self._tip_job = None
         s = px(32)
         fit_glyph = "\ue81d" if icons else "\u2316"  # lokalizacja / celownik
         for k, (label, kind) in enumerate((("+", "in"), ("−", "out"), (fit_glyph, "fit"))):
@@ -364,6 +589,48 @@ class MapView(tk.Canvas):
         if key != self._hovkey:
             self._hovkey = key
             self._apply_hover()
+            self._tip_hide()
+            if key is not None and self.tips:
+                self._tip_job = self.after(450, lambda k=key: self._tip_show(k))
+
+    def _tip_hide(self) -> None:
+        if self._tip_job is not None:
+            try:
+                self.after_cancel(self._tip_job)
+            except tk.TclError:
+                pass
+            self._tip_job = None
+        self.delete("tip")
+
+    def _tip_text(self, key) -> str:
+        if key[0] == "btn":
+            return self.tips.get(key[1], "")
+        if key[0] == "head":
+            return self.tips.get("expand" if self.legend_collapsed else "collapse", "")
+        if key[0] == "row":
+            return self.tips.get("show" if key[1] in self.hidden else "hide", "")
+        return ""
+
+    def _tip_show(self, key) -> None:
+        """Podpowiedź narysowana na płótnie obok najechanego przycisku (po prawej stronie, w obrębie mapy)."""
+        self._tip_job = None
+        if key != self._hovkey or self._drag_active:
+            return
+        text, target = self._tip_text(key), self._hov_targets.get(key)
+        if not text or target is None:
+            return
+        p = self.pal
+        cy = (target[1] + target[3]) / 2
+        left = self._legend_box[2] if key[0] != "btn" and self._legend_box else target[2]
+        tid = self.create_text(left + px(16), cy, text=text, anchor="w", font=theme.F["small"], fill=p.fg, tags="tip")
+        x0, y0, x1, y1 = self.bbox(tid)
+        shift = min(0, self.winfo_width() - px(6) - (x1 + px(8)))
+        if shift:
+            self.move(tid, shift, 0)
+            x0, y0, x1, y1 = self.bbox(tid)
+        box = self.create_rectangle(x0 - px(8), y0 - px(4), x1 + px(8), y1 + px(4), fill=p.flyout,
+                                    outline=p.flyout_border, tags="tip")
+        self.tag_lower(box, tid)
 
     # ---- kursor zależny od akcji ----------------------------------------
     def _set_cursor(self, name: str) -> None:
@@ -377,6 +644,8 @@ class MapView(tk.Canvas):
 
     def _hover_cursor(self, x: float, y: float) -> str:
         """Rączka nad przyciskami, legendą i znacznikami; celownik przy wyborze miejsca; reszta – strzałka."""
+        if self._mmode is not None:
+            return "crosshair"
         if self._hit_button(x, y) or self._inside(self._legend_head, x, y):
             return "hand2"
         if any(self._inside(hit[:4], x, y) for hit in self._legend_hits):
@@ -385,10 +654,18 @@ class MapView(tk.Canvas):
             return "arrow"
         if self.pick_mode:
             return "crosshair"
-        return "hand2" if self._marker_at(int(x), int(y)) is not None else "arrow"
+        if self._group_at(x, y) is not None:
+            return "hand2"
+        hit = self._marker_at(int(x), int(y))
+        if hit is not None and hit == self._selected and self.on_move is not None:
+            return "fleur"  # zaznaczony znacznik można przeciągnąć
+        return "hand2" if hit is not None else "arrow"
 
     def _on_motion(self, e) -> None:
         self._ptr = (e.x, e.y)
+        if self._mmode is not None:
+            self._mdrag_pos = self._move_pos(e)
+            self.redraw()
         if not self._drag_active:
             self._set_cursor(self._hover_cursor(e.x, e.y))
             self._set_hover(self._hover_key_at(e.x, e.y))
@@ -416,6 +693,7 @@ class MapView(tk.Canvas):
         return "break"
 
     def _on_double(self, e) -> None:
+        self._on_press(e)  # Tk dostarcza szybkie drugie i trzecie kliknięcie wyłącznie jako Double/Triple
         if not self._hit_button(e.x, e.y) and self._marker_at(e.x, e.y) is None:
             self._zoom_at(1, e.x, e.y)
 
@@ -428,9 +706,9 @@ class MapView(tk.Canvas):
     def _marker_at(self, x: int, y: int) -> Optional[int]:
         best, dist = None, px(14) ** 2
         for i, pt in enumerate(self.points):
-            if pt["coll_index"] in self.hidden:
+            if pt["coll_index"] in self.hidden or i in self._grouped:
                 continue
-            sx, sy = self._screen(pt["lat"], pt["lon"])
+            sx, sy = self._pos(i)
             d = (sx - x) ** 2 + (sy - y) ** 2
             if d <= dist:
                 best, dist = i, d
@@ -438,6 +716,15 @@ class MapView(tk.Canvas):
 
     def _on_press(self, e) -> None:
         self._press, self._moved = (e.x, e.y), False
+        self._mpressed = self._mmode is not None  # w trybie „Przesuń” liczy się tylko kliknięcie wykonane na mapie
+        # zaznaczony znacznik można przesunąć (tylko zaznaczony – zwykłe przeciąganie przesuwa mapę)
+        self._mcand = False
+        sel = self._selected
+        if (sel is not None and self.on_move is not None and not self.pick_mode and self._mmode is None and not self._hit_button(e.x, e.y)
+                and not self._inside(self._legend_box, e.x, e.y) and self._marker_at(e.x, e.y) == sel):
+            sx, sy = self._pos(sel)
+            self._moff = (sx - e.x, sy - e.y)
+            self._mcand = True
 
     def _on_drag(self, e) -> None:
         if self._press is None:
@@ -448,6 +735,13 @@ class MapView(tk.Canvas):
         self._moved = True
         self._drag_active = True
         self._set_cursor("fleur")
+        if self._mmode is not None:
+            self._mdrag_pos = self._move_pos(e)  # po przesunięciu mapy punkt dalej podąża za wskaźnikiem
+        if self._mcand:
+            self._mdrag = self._selected
+            self._mdrag_pos = self.latlon_at(e.x + self._moff[0], e.y + self._moff[1])
+            self.redraw()
+            return
         self.cx -= dx
         self.cy -= dy
         n = TILE * 2 ** self.zoom
@@ -458,6 +752,33 @@ class MapView(tk.Canvas):
     def _on_release(self, e) -> None:
         self._drag_active = False
         self._ptr = (e.x, e.y)
+        self._press = None  # bez naciśnięcia na mapie ruch z wciśniętym przyciskiem nie może przesuwać widoku
+        if self._mmode is not None:
+            if self._moved:
+                self._mdrag_pos = self._move_pos(e)
+                self.redraw()
+                self._refresh_cursor()
+                return
+            if (self._mpressed and not self._hit_button(e.x, e.y)
+                    and not self._inside(self._legend_box, e.x, e.y)):
+                i, pos = self._mmode, self._move_pos(e)
+                self._mmode = self._mdrag = self._mdrag_pos = None
+                if self.on_move is not None:
+                    self.on_move(i, pos[0], pos[1])
+                self.redraw()
+                self._refresh_cursor()
+                return
+            self._refresh_cursor()
+            return  # puszczenie przycisku bez wcześniejszego naciśnięcia na mapie (np. po kliknięciu pozycji menu)
+        if self._mdrag is not None:
+            i, pos = self._mdrag, self._mdrag_pos
+            self._mdrag = self._mdrag_pos = None
+            self._mcand = False
+            if pos is not None and self.on_move is not None:
+                self.on_move(i, pos[0], pos[1])
+            self.redraw()
+            self._refresh_cursor()
+            return
         if self._moved:
             self._refresh_cursor()
             return
@@ -487,7 +808,15 @@ class MapView(tk.Canvas):
             lat, lon = self.latlon_at(e.x, e.y)
             self.on_pick(lat, lon)
             return
+        grp = self._group_at(e.x, e.y)
+        if grp is not None:
+            self._selected = None
+            self._open_group(grp)
+            self._refresh_cursor()
+            return
         hit = self._marker_at(e.x, e.y)
+        if self._spread is not None and hit not in self._spread[1]:
+            self._spread = None  # kliknięcie poza rozsuniętą grupą zwija ją
         if hit is None:
             self.temp = None  # kliknięcie w puste miejsce usuwa znacznik wyszukanego miejsca
         self._selected = None if hit == self._selected else hit

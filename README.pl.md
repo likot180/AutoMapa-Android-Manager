@@ -5,6 +5,13 @@ przez ADB: kopie zapasowe i ich przywracanie, instalacja programu (APK) i wgrywa
 Interfejs jest wzorowany na Ustawieniach Windows 11 (jasny i ciemny motyw, zaokrąglone sekcje,
 pasek boczny z zakładkami).
 
+## Nowości w 1.3.0
+
+- Mapa: przesuwanie punktów (przeciągnięcie zaznaczonego znacznika albo „Przesuń” z menu), menu prawego przycisku, grupowanie
+  nakładających się punktów, podpowiedzi przycisków i pamięć podręczna kafelków na dysku.
+- Pola tekstowe: menu Wytnij / Kopiuj / Wklej / Zaznacz wszystko i przycisk × czyszczący zawartość.
+- Tabela ulubionych: kliknięcie poza polem zapisuje zmianę, a pustej nazwy punktu nie da się zapisać.
+
 Autor: Piotr Deres ([likoton.pl](https://likoton.pl)). Licencja: GNU AGPL v3 (plik `LICENSE`).
 Kod źródłowy: https://github.com/likot180/AutoMapa-Android-Manager. English version: [README.md](README.md).
 
@@ -36,18 +43,24 @@ Na telefonie włącz debugowanie USB (Opcje programisty) i zaakceptuj komunikat 
   potrafi zainstalować aplikację dla innego konta i wtedy nie ma jej na liście aplikacji. Po instalacji aplikacja sprawdza widoczność pakietu i w razie potrzeby wykonuje `pm install-existing --user <ID>`. Gdy Android odrzuci starszą wersję (`INSTALL_FAILED_VERSION_DOWNGRADE`), aplikacja proponuje odinstalowanie obecnej (`pm uninstall -k`, z zachowaniem danych aplikacji) i zainstalowanie wybranej; najpierw zrób kopię zapasową, bo system może usunąć folder `Android/obb`. Odnośniki do automapa.pl (oficjalny APK) i apkpure.com (starsze wersje – po ich instalacji pobieranie map z poziomu aplikacji może nie działać).
 - **Instalacja → Mapy** – wybór pliku ZIP z mapą (np. `aAM_Polska_2609_6.1774.zip`), wybór nośnika (pamięć
   wewnętrzna lub wykryta karta pamięci) i wgranie do `<nośnik>/Android/obb/pl.aqurat.automapa/AutoMapa/Maps/<Polska|Europe>`. Rodzaj mapy aplikacja rozpoznaje sama: najpierw po nazwie w pliku `version.info`, potem po zawartości archiwum (jeden plik `PL.all.c` = Polska, wiele plików `XX.all.c` = Europe), na końcu po nazwie pliku ZIP. Brakujące katalogi są tworzone, a istniejące pliki mapy – usuwane i wgrywane od nowa. Mapy oficjalne: https://www.automapa.pl/nawigacja/pobierz (W Androidzie `/sdcard` to wewnętrzna pamięć współdzielona, a nie karta pamięci.)
-- **Ustawienia** – język (systemowy/polski/angielski), motyw (systemowy/jasny/ciemny), format archiwum, dziennik operacji włączony/wyłączony (domyślnie wyłączony; po włączeniu jest domyślnie ukryty i można go pokazać w pasku postępu). Konfiguracja: `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).
+- **Ustawienia** – język (systemowy/polski/angielski), motyw (systemowy/jasny/ciemny), format archiwum, dziennik operacji włączony/wyłączony (domyślnie wyłączony; po włączeniu jest domyślnie ukryty i można go pokazać w pasku postępu), grupowanie punktów na mapie (domyślnie włączone). Konfiguracja: `%APPDATA%\AutoMapaManager\config.json` (Linux `~/.config`, macOS `~/Library/Application Support`).
 - **Punkty ulubione → Edytuj** – wczytanie `default.fav.xml` z urządzenia, pliku lub kopii zapasowej (i scalanie kolejnych plików),
   edycja punktów w tabeli (nazwa, opis, współrzędne, typ, kolekcja), dodawanie punktów, sortowanie, zaznaczanie polami wyboru, usuwanie i przenoszenie grup punktów, usuwanie kolekcji, kolory kolekcji, import z CSV/GPX/KML z dopasowaniem pól, eksport do CSV/GPX/KML, pokazanie punktów na wbudowanej mapie OpenStreetMap (lub w przeglądarce z Leaflet),
   wysłanie na urządzenie (poprzedni plik z urządzenia jest wcześniej zachowywany w kopii). Typ punktu jest pokazany jako ikona w tabeli, na listach typów i na mapie.
+  Edycję komórki zatwierdza Enter lub kliknięcie poza polem (Esc anuluje); nazwa punktu nie może być pusta.
   Okno **Mapa** („Punkty ulubione na mapie”) ma wspólną wyszukiwarkę (adresy przez OpenStreetMap Nominatim i punkty ulubione), dodawanie punktu
-  w znalezionym adresie lub w miejscu wskazanym na mapie (z odwrotnym geokodowaniem), legendę z filtrem kolekcji (pokaż/ukryj kolekcję), przycisk centrowania na widocznych punktach, dymek punktu, pełny ekran (F11 lub przycisk) i pasek tytułu zgodny z motywem.
+  w znalezionym adresie lub w miejscu wskazanym na mapie (z odwrotnym geokodowaniem), legendę z filtrem kolekcji (pokaż/ukryj kolekcję), przycisk centrowania na widocznych punktach, dymek punktu, menu prawego przycisku (edytuj, przesuń, usuń, dodaj punkt, skopiuj współrzędne), przesuwanie punktu przez przeciągnięcie zaznaczonego znacznika (Esc anuluje, Ctrl+Z cofa), pełny ekran (F11 lub przycisk) i pasek tytułu zgodny z motywem.
+  Nakładające się punkty łączą się w grupę z liczbą: kliknięcie przybliża mapę, a punkty w tym samym miejscu rozsuwa
+  wachlarzem. Przyciski mapy i legendy mają podpowiedzi. Pobrane kafelki są przechowywane w podfolderze `tiles` katalogu
+  konfiguracji (14 dni bez ponownego pobierania, maks. 300 MB; odwiedzone miejsca widać też bez sieci).
 - **Punkty ulubione → Konwertuj** – konwersja pliku ulubionych w starym formacie `.fav` (zwykle `default.fav`) na `.fav.xml`
   (zawsze `default.fav.xml`); wynik domyślnie trafia obok pliku źródłowego.
 - **O programie** – wersje aplikacji, ADB i 7-Zip, autor, licencje (jedno okno: AGPL aplikacji, wykaz dołączonych  składników i pełne teksty ich licencji), linki do wsparcia.
 
 Gdy trwa operacja, na dole okna (obok przycisków Ustawienia i O programie) pojawia się pasek postępu: nazwa
 operacji, bieżący komunikat, procenty i przycisk Anuluj. Jeśli urządzenie zostanie rozłączone w trakcie operacji, jest ona przerywana krótkim komunikatem zamiast surowych błędów adb. Komunikaty adb w oknie Wi-Fi są tłumaczone na język interfejsu. Przy zamykaniu aplikacja pyta, czy wyłączyć też serwer adb.
+
+Pola tekstowe mają menu prawego przycisku (Wytnij, Kopiuj, Wklej, Zaznacz wszystko) i przycisk × czyszczący zawartość.
 
 ## Struktura archiwum kopii
 
